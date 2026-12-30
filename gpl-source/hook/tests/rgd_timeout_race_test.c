@@ -296,48 +296,6 @@ static void source_rename(void) {
     puts("RGI rename: a source renamed between LOADING and PROCEED_TO_ROUTE keeps the maneuvers sent before it PASS");
 }
 
-static void trace_dedup(void) {
-    rgd_update_t u;
-    rgd_clear_state("trace dedup test");
-
-    memset(&u, 0, sizeof(u));
-    u.present = RGD_UPD_ROUTE_STATE | RGD_UPD_SOURCE_NAME | RGD_UPD_SOURCE_SUPPORTS_RG;
-    u.route_state = 1;
-    snprintf(u.source_name, sizeof(u.source_name), "%s", "AmapNavApp");
-    u.source_supports_route_guidance = 1;
-    assert(rgd_trace_should_log(&u) == true);   /* first frame logs */
-    assert(rgd_trace_should_log(&u) == false);  /* repeated 1 Hz frame suppressed */
-
-    /* Distance-only frame (none of state/src/rg) stays suppressed */
-    memset(&u, 0, sizeof(u));
-    u.present = RGD_UPD_DISTANCE_REMAINING;
-    assert(rgd_trace_should_log(&u) == false);
-
-    /* Route state change logs once */
-    memset(&u, 0, sizeof(u));
-    u.present = RGD_UPD_ROUTE_STATE | RGD_UPD_SOURCE_NAME | RGD_UPD_SOURCE_SUPPORTS_RG;
-    u.route_state = 5;
-    snprintf(u.source_name, sizeof(u.source_name), "%s", "AmapNavApp");
-    u.source_supports_route_guidance = 1;
-    assert(rgd_trace_should_log(&u) == true);
-    assert(rgd_trace_should_log(&u) == false);
-
-    /* Source name change logs once */
-    snprintf(u.source_name, sizeof(u.source_name), "%s", "Apple Maps");
-    assert(rgd_trace_should_log(&u) == true);
-    assert(rgd_trace_should_log(&u) == false);
-
-    /* source_supports_route_guidance change logs once */
-    u.source_supports_route_guidance = 0;
-    assert(rgd_trace_should_log(&u) == true);
-    assert(rgd_trace_should_log(&u) == false);
-
-    /* rgd_clear_state resets trace memory so next session logs again */
-    rgd_clear_state("trace dedup reset");
-    assert(rgd_trace_should_log(&u) == true);
-    puts("RGI trace dedup: repeated state/source/rg frames suppressed, changes and reset logged PASS");
-}
-
 int main(void) {
     route_state(1); route_state(0); expire_pending();
     race_next_zero = true;
@@ -412,6 +370,5 @@ int main(void) {
     source_lifecycle();
     restarted_route();
     source_rename();
-    trace_dedup();
     return 0;
 }

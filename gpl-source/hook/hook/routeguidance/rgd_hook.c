@@ -987,8 +987,6 @@ static void write_bus_snapshot_from_cache(int extra_slot, const rgd_maneuver_t* 
     bus_send_text(EVT_RGD_UPDATE, BUS_FLAG_STICKY, b);
 }
 
-static void rgd_trace_reset(void);
-
 void rgd_clear_state(const char* reason) {
     g_rgd.active = false;
     g_rgd.sent_5203 = false;
@@ -1014,7 +1012,6 @@ void rgd_clear_state(const char* reason) {
     rgd_maneuver_map_reset();
     memset(g_rgd.lane_slot_published, 0, sizeof(g_rgd.lane_slot_published));
     rgd_update_cache_reset();
-    rgd_trace_reset();
     uint64_t gen = g_rgd.route_generation;
 
     {
@@ -1163,45 +1160,37 @@ static void rgd_mark_first_response(uint16_t msgid) {
 
 /* pcm4 0.7.21: numbers-only WARN trace of route frames (no road, place or
  * source names): which keys a 0x5201 carries, its state, maneuver count and
- * list.  0.8.0-rc3 + mu1101-custom: log only when route state, source name,
- * or source_supports_route_guidance actually changes (some navigation apps
- * include SOURCE_NAME and SOURCE_SUPPORTS_RG in every 1 Hz 0x5201 frame). */
+ * list.  0.8.0-rc3: only a route state change or a source name/support
+ * frame (route start, end, app change); maneuver-list frames came about once
+ * a second on a route and filled the log.  0.8.0: only a changed source. */
 static int rgd_trace_last_state = -2;
+/* 0.8.0: iOS repeats the source name and support flag in every frame, so
+ * "present" let each frame through (about one line a second, MU1101 rc4
+ * log). Only a changed name (length + FNV-1a) or flag is a source event. */
+static uint32_t rgd_trace_last_source = 0;
 static int rgd_trace_last_rg = -2;
-static bool rgd_trace_has_src = false;
-static char rgd_trace_last_src[64];
-
-static void rgd_trace_reset(void) {
-    rgd_trace_last_state = -2;
-    rgd_trace_last_rg = -2;
-    rgd_trace_has_src = false;
-    rgd_trace_last_src[0] = '\0';
+static uint32_t rgd_trace_source_key(const char* s) {
+    uint32_t h = 2166136261u;
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)s[i]) * 16777619u;
+    return (h ^ (uint32_t)n) | 1u;
 }
-
-static bool rgd_trace_should_log(const rgd_update_t* upd) {
+static void rgd_trace_update(const rgd_update_t* upd) {
     int state = (upd->present & RGD_UPD_ROUTE_STATE) ? (int)upd->route_state : -1;
     bool state_changed = state != -1 && state != rgd_trace_last_state;
     if (state != -1) rgd_trace_last_state = state;
-
-    bool src_changed = false;
+    bool source_changed = false;
     if (upd->present & RGD_UPD_SOURCE_NAME) {
-        if (!rgd_trace_has_src || strcmp(upd->source_name, rgd_trace_last_src) != 0) {
-            src_changed = true;
-            snprintf(rgd_trace_last_src, sizeof(rgd_trace_last_src), "%s", upd->source_name);
-            rgd_trace_has_src = true;
-        }
+        uint32_t key = rgd_trace_source_key(upd->source_name);
+        if (key != rgd_trace_last_source) source_changed = true;
+        rgd_trace_last_source = key;
     }
-
-    int rg = (upd->present & RGD_UPD_SOURCE_SUPPORTS_RG)
-                 ? (int)upd->source_supports_route_guidance : -1;
-    bool rg_changed = rg != -1 && rg != rgd_trace_last_rg;
-    if (rg != -1) rgd_trace_last_rg = rg;
-
-    return state_changed || src_changed || rg_changed;
-}
-
-static void rgd_trace_update(const rgd_update_t* upd) {
-    if (!rgd_trace_should_log(upd))
+    if (upd->present & RGD_UPD_SOURCE_SUPPORTS_RG) {
+        int rg = (int)upd->source_supports_route_guidance;
+        if (rg != rgd_trace_last_rg) source_changed = true;
+        rgd_trace_last_rg = rg;
+    }
+    if (!state_changed && !source_changed)
         return;
     char list[64];
     int off = 0;

@@ -2,11 +2,12 @@
 
 > [!IMPORTANT]
 > **Single-firmware fork — `MU1101` (`MHI2_CN_POG11_P1101`) only.**
-> This repository is a personal fork of [CorsairCat/mhi2-pcm4-carplay-alt-cluster](https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster) branched from `v0.8.0-rc4`, built and maintained **only for CN-market PCM 4.0 `MU1101` (`MHI2_CN_POG11_P1101`)**.
-> - Other firmware profiles (`MU0815`, `MU0816`, `MU0818`, `MU1022`, `MU1394`, `MU1476`, `MU1502`) are **not built, packaged, or supported** in this fork.
+> This repository is a personal fork of [CorsairCat/mhi2-pcm4-carplay-alt-cluster](https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster) (branch `mu1101-custom`, based on upstream `v0.8.0`), built and maintained **only for CN-market PCM 4.0 `MU1101` (`MHI2_CN_POG11_P1101`)**.
+> - Other firmware profiles (`MU0815`, `MU0816`, `MU0818`, `MU1022`, `MU1302`, `MU1394`, `MU1476`, `MU1502`) are **not built, packaged, or supported** in this fork.
+> - `master` stays synced with upstream; all MU1101 customizations live on `mu1101-custom`.
 > - If your car runs any other firmware (or you want universal multi-MU releases and porting support), please use the upstream project: [CorsairCat/mhi2-pcm4-carplay-alt-cluster](https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster).
 >
-> **本仓库为仅针对 `MU1101`（`MHI2_CN_POG11_P1101`）的个人定制分支**，基于上游 [CorsairCat/mhi2-pcm4-carplay-alt-cluster](https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster) `v0.8.0-rc4` 派生。本分支不再构建、打包或维护其他 MU 版本（`MU0815` / `MU0816` / `MU0818` / `MU1022` / `MU1394` / `MU1476` / `MU1502`）；其他固件车主请直接使用上游仓库。
+> **本仓库为仅针对 `MU1101`（`MHI2_CN_POG11_P1101`）的个人定制分支（`mu1101-custom`）**，基于上游 [CorsairCat/mhi2-pcm4-carplay-alt-cluster](https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster) `v0.8.0` 正式版派生（`master` 分支保持与上游同步）。本分支不再构建、打包或维护其他 MU 版本（`MU0815` / `MU0816` / `MU0818` / `MU1022` / `MU1302` / `MU1394` / `MU1476` / `MU1502`）；其他固件车主请直接使用上游仓库。
 
 > [!WARNING]
 > **MU1101 with a patched `smartphone_integrator`? Enable CarPlay with M.I.B. (`FEC 00060800`) first.**
@@ -27,17 +28,15 @@ Only one firmware profile is built and verified on the `mu1101-custom` branch:
 
 | Region | PCM4 Firmware (SW Train / MU) | Status in this fork |
 | --- | --- | --- |
-| CN | `MHI2_CN_POG11_P1101` / `MU1101` | Maintained & car-tested (base: upstream `v0.8.0-rc4`) |
+| CN | `MHI2_CN_POG11_P1101` / `MU1101` | Maintained & car-tested (base: upstream `v0.8.0`) |
 
 Every card still checks the unit's exact firmware hashes before touching any file and refuses with zero changes on any mismatch.
 
-## Changes vs Upstream `v0.8.0-rc4`
+## Changes vs Upstream `v0.8.0`
 
-- **`rgd_hook.c` log deduplication** (`gpl-source/hook/hook/routeguidance/rgd_hook.c`):
-  - Track the last logged `route_state`, `source_name`, and `source_supports_route_guidance`, and only emit `rgd upd` WARN lines when one of them actually changes (prevents 1 Hz log spam from navigation apps that attach `SOURCE_NAME` / `SOURCE_SUPPORTS_RG` to every `0x5201` frame).
-  - Reset trace state in `rgd_clear_state()` and verify with the new `trace_dedup()` test in `gpl-source/hook/tests/rgd_timeout_race_test.c`.
+- Upstream `v0.8.0` adopted the `rgd_hook.c` 1 Hz `rgd upd` deduplication (plus HMI `ClusterTbt` distance-only dedup and `first_pair.rs` pairing improvements), so this branch currently tracks upstream `v0.8.0` cleanly with zero component divergence.
 - **MU1101 local build & packaging workflow** (`local-mu1101/`, `wireless-us/package_region.py`, `wireless-us/card_parts.py`, `wireless-us/regions/mu1101.conf`):
-  - Support repacking directly from an activated GitHub `v0.8.0-rc4` MU1101 base card while keeping all GEM, ELF, Java 1.4, and SHA256 safety gates active.
+  - Support repacking directly from an activated GitHub `v0.8.0` MU1101 base card while keeping all GEM, ELF, Java 1.4, and SHA256 safety gates active.
   - Add helper scripts under [`local-mu1101/`](local-mu1101/README.md) for local macOS (Docker + QNX 6.5 ARMv7 C/C++ & Rust toolchains) builds and MU1101 SD card packaging.
 
 ## Local Build & Packaging (MU1101)

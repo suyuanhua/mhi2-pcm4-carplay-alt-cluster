@@ -1,11 +1,11 @@
 # MU1101 本地开发与打包说明
 
-基于 `CorsairCat/mhi2-pcm4-carplay-alt-cluster` `v0.8.0-rc4`（`6890b40`）建立的 MU1101（`MHI2_CN_POG11_P1101`）专属定制分支（`mu1101-custom`）。
+基于 `CorsairCat/mhi2-pcm4-carplay-alt-cluster` `v0.8.0` 正式版建立的 MU1101（`MHI2_CN_POG11_P1101`）专属定制分支（`mu1101-custom`）。
 
 ## 目录说明
 - `private/`（已 `.gitignore`，绝不入库）：
-  - `private/releases/mu1101-v0.8.0-rc4-base-sd.zip`：由 GitHub 官方 `v0.8.0-rc4` 通用卡激活得到的 MU1101 底包
-  - `private/releases/...`：16 个经 SHA256 校验的 `v0.8.0-rc4` 预编译基线组件
+  - `private/releases/mu1101-v0.8.0-base-sd.zip`：由 GitHub 官方 `v0.8.0` 通用卡激活得到的 MU1101 底包
+  - `private/releases/...`：16 个经 SHA256 校验的 `v0.8.0` 预编译基线组件
   - `private/gpl-work/`：`assemble-gpl.sh` 拼装出的完整可编译源码树（`hook-tree` / `daemon-tree` / `si-tree`）
   - `private/dist/`：本地打包输出的 MU1101 SD 卡 zip
 - `../private/stock-mu1101/`：本车 `PCM4.zip` 解出的原厂固件与反编译 `stock.jar`（31,078 类）
