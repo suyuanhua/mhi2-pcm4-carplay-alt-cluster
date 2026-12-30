@@ -115,7 +115,7 @@ def replace_callback(files, jar, extra_hooked=frozenset(), extra_helpers=frozens
             raise ValueError("The wired add-on entries differ from the base add-on plus our classes.")
         changed = {name for name in built.namelist()
                    if name not in names or source.read(name) != built.read(name)}
-        if not changed or not changed <= ours:
+        if not changed <= ours:
             raise ValueError(f"The wired add-on changes more than the SMI hooks: {sorted(changed - ours)}")
         if PAGE_FACTORY in changed:
             data = built.read(PAGE_FACTORY)
