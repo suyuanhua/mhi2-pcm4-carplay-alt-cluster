@@ -266,14 +266,17 @@ def gem_shell(files, version, title):
         files[f"esd/scripts/{script}"] = (gem_wrapper(action), EXEC)
     name = "pcm4ac-kit/wired/complete.sh"
     body, mode = files[name]
-    if body.count(INTERLOCK) != 1 or b"PCM4_CARPLAY_ONE_PRESS" in body:
-        raise ValueError("The wired installer's wireless interlock has changed.")
-    body = body.replace(INTERLOCK, ONE_PRESS)
+    if ONE_PRESS not in body:
+        if body.count(INTERLOCK) != 1 or b"PCM4_CARPLAY_ONE_PRESS" in body:
+            raise ValueError("The wired installer's wireless interlock has changed.")
+        body = body.replace(INTERLOCK, ONE_PRESS)
     # 0.6.3: the full process list (pidin ar) holds the j9 command line (VIN,
     # IMSI). Keep it in RAM for the check and delete it; drop old SD copies.
-    if body.count(PROCESS_LIST) != 1:
-        raise ValueError("The wired installer's process check has changed.")
-    files[name] = (body.replace(PROCESS_LIST, PROCESS_LIST_RAM), mode)
+    if PROCESS_LIST_RAM not in body:
+        if body.count(PROCESS_LIST) != 1:
+            raise ValueError("The wired installer's process check has changed.")
+        body = body.replace(PROCESS_LIST, PROCESS_LIST_RAM)
+    files[name] = (body, mode)
 PROCESS_LIST = b"""            pidin ar > "$state/complete-processes.txt" || fail 'Cannot establish process state'
             while IFS= read -r line; do
                 case "$line" in *pcm4-projection-runtime*|*pcm4-supervisor*|*pcm4-render-test*|*'/pcm4-projection/supervisor.sh'*|*pattern-context.sh*) active=1;;esac
@@ -421,18 +424,25 @@ def package(region, output):
 
     patched_si = conf["factory_si_known_patched_sha256"]
 
-    def factory_rows(si_sha):
+    def factory_rows(si_sha, alt_si_sha=None):
+        si_line = f"{si_sha}  eso/bin/apps/smartphone_integrator"
+        if alt_si_sha:
+            si_line = f"{si_line}  {alt_si_sha}"
         return {
             f"{conf['factory_btstack_sha256']}  eso/bin/apps/btstack",
-            f"{si_sha}  eso/bin/apps/smartphone_integrator",
+            si_line,
             f"{conf['factory_libairplay_sha256']}  eso/lib/libairplay.so",
             f"{conf['stock_dio_sha256']}  eso/bin/apps/dio_manager  {conf['wired_dio_sha256']}",
         }
     base_rows = set(files[PREFIX + "factory.sha256"][0].decode().splitlines())
     # 0.8.0: the MU1101 and MU1022 base cards were built from a car's FEC-patched
     # SI (then taken for the factory file); their SI row names the patched file.
+    # Also accept an activated v0.8.0-rc4+ base card that already has the two-column SI row.
     if base_rows != factory_rows(conf["factory_si_sha256"]) and not (
-            patched_si and base_rows == factory_rows(patched_si)):
+            patched_si and base_rows in (
+                factory_rows(patched_si),
+                factory_rows(conf["factory_si_sha256"], patched_si),
+            )):
         raise ValueError(f"The base card is not a {region} card (factory.sha256).")
     # 0.7.4: a known non-stock factory SI (third-party binary FEC patch) is
     # accepted as the SI row's alternate; manage.sh warns when it matched. The
@@ -863,6 +873,8 @@ CLUSTER_ANCHOR = b"  wired-db-status) verify_current;request status '' ;;\n"
 def add_cluster_routes(files):
     name = "pcm4ac-kit/wired/action.sh"
     body, mode = files[name]
+    if CLUSTER_ROUTES + CLUSTER_ANCHOR in body:
+        return
     if b"wired-cluster-profile-" in body or body.count(CLUSTER_ANCHOR) != 1:
         raise ValueError("The wired action.sh is not the v0.4.2 one (cluster routes).")
     files[name] = (body.replace(CLUSTER_ANCHOR, CLUSTER_ROUTES + CLUSTER_ANCHOR), mode)
@@ -915,6 +927,15 @@ def replace_wired_lsd(files, record):
     new = None
     path = FULL
     old, mode = files[path + WIRED_LSD]
+    if old.endswith(LSD_WATCHER) and LSD_NAV_WAIT in old:
+        restored = old[:-len(LSD_WATCHER)].replace(LSD_NAV_WAIT, STOCK_NAV_WAIT, 1)
+        if digest(restored) == WIRED_LSD_BASE:
+            # Base card already carries the upgraded 0.7.18+ lsd.sh; verify manifest/registry and keep it.
+            cur_digest = digest(old)
+            manifest = files[path + "manifest"][0].decode().splitlines()
+            if sum(1 for r in manifest if r.startswith(f"{WIRED_LSD}|{WIRED_LSD_PATH}|755|{cur_digest}|")) != 1:
+                raise ValueError("The wired manifest lacks the upgraded lsd.sh row.")
+            return
     if digest(old) != WIRED_LSD_BASE:
         raise ValueError("The wired lsd.sh is not the v0.4.2 one.")
     if not old.endswith(b"\nfi\n") or b"pcm4-bootcard" in old:
