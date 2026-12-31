@@ -91,9 +91,9 @@ REGION_KEYS = {
     "hmi_known_addon_sha256", "identity_nvss_video_sha256", "identity_nvmedia_audio_sha256",
     "identity_mm_ipod_sha256", "identity_iap2client_sha256", "identity_libutil_sha256", "identity_lsd_jxe_sha256",
 }
-SHARED_KEYS = {f"{name}{suffix}" for name in ("daemon", "vdata", "iap2_vehicle", "exlap_probe", "hook", "si_adapter",
-                                               "alt_screen_lib", "iap2_rgd", "mm_ipod_launcher",
-                                               "uaputl_5eac78c3", "uaputl_e0bf1966")
+SHARED_KEYS = {f"{name}{suffix}" for name in ("daemon", "wireless_runtime", "vdata", "iap2_vehicle", "exlap_probe",
+                                               "hook", "si_adapter", "alt_screen_lib", "iap2_rgd", "mm_ipod_launcher",
+                                               "mdns_guard", "uaputl_5eac78c3", "uaputl_e0bf1966")
                for suffix in ("", "_sha256")} | {"version"}
 # Release version of the wireless card (MAJOR.MINOR.PATCH; 0.5.0 = the former
 # A21 r6f; 0.8.0: an optional -rcN release-candidate suffix). Written to
@@ -126,6 +126,9 @@ SCRIPTS = {
     "pcm4ac-wifi-ap.sh": "pcm4ac-wifi-ap.sh",
     "pcm4ac-start-ap.sh": "pcm4ac-start-ap.sh",
     "pcm4ac-start-ap.stock": "pcm4ac-start-ap.stock",
+    # 0.8.3: SI's CarPlay cleanup script, skipping its mdnsd slay while the
+    # wireless runtime owns the responder (runtime.sh lays it for one boot).
+    "pcm4ac-carplay-cleanup.sh": "pcm4ac-carplay-cleanup.sh",
     "collect-evidence.sh": "collect-evidence.sh",
     "entry.sh": "entry.sh",
     "identity-check.sh": "identity-check.sh",
@@ -144,6 +147,8 @@ SCRIPTS = {
 }
 ALIGN = "pcm4ac-iap2-align.sh"
 WIFI_AP_FILES = ("pcm4ac-wifi-ap.sh", "pcm4ac-start-ap.sh", "pcm4ac-start-ap.stock")
+# 0.8.3: SI cleanup-script overlay (runtime.sh lays it for one boot).
+CLEANUP_FILES = ("pcm4ac-carplay-cleanup.sh",)
 # 0.8.0: stock uaputl builds (first 8 hex digits of their sha256) with a patched copy.
 UAPUTL_BUILDS = ("5eac78c3", "e0bf1966")
 START_AP_STOCK_SHA256 = "23efb658a8f734b10da67423ab72445db8555be38996527f45ece8b198e90f10"
@@ -470,6 +475,8 @@ def package(region, output):
     binaries = {
         DAEMON: arm_elf(pinned(shared, "daemon"), "wireless-daemon", (
             b"CP_CAR_NAME_FILE", b"CP_EAP_SOCKET", b"CP_LOCATION_MOTION")),
+        PREFIX + "wireless_runtime": arm_elf(pinned(shared, "wireless_runtime"), "wireless_runtime", (
+            b"[wireless-runtime] owned mDNS pid=", b"/tmp/carplay_mdns_managed")),
         HOOK: arm_elf(pinned(shared, "hook"), "libcarplay_hook.so", (
             b"nvmedia AAC-LC ready", b"two-finger touch: dio_manager touch report layout matches",
             b"voice input: Opus limited to the stock voice rate")),
@@ -496,13 +503,20 @@ def package(region, output):
         if f":{shared[f'uaputl_{build}_sha256']}".encode() not in manage:
             raise ValueError(f"manage.sh does not know the patched uaputl {build}.")
     if conf["iap2_align"] == "on":
-        # r5 wired turn-by-turn: one build for every region, profiles by exact sha256.
+        # Wired add-on (r5; 0.8.2): one build for every region; the driver profile
+        # by size (the boot identity check has matched the files), every word it
+        # touches checked; route guidance and 0x4E0E (USB phone address).
         binaries[PREFIX + "libpcm4-iap2-rgd.so"] = arm_elf(pinned(shared, "iap2_rgd"), "libpcm4-iap2-rgd.so", (
             b"ipod-drvr-iap2.so", b"mm-ipod.stock", b"RouteGuidanceDisplayComponent",
-            conf["iap2_driver_sha256"].encode(), conf["identity_mm_ipod_sha256"].encode()))
+            b"DeviceTransportIdentifierNotification", b"/ramdisk/var/run/pcm4-wireless/usb-phone",
+            b"usbid.rejected"))
         binaries[PREFIX + "pcm4-mm-ipod"] = arm_elf(pinned(shared, "mm_ipod_launcher"), "pcm4-mm-ipod", (
             b"--pcm4-check", b"/mnt/app/armle/usr/sbin/mm-ipod", b"libpcm4-iap2-rgd.so",
-            conf["identity_mm_ipod_sha256"].encode()))
+            b"usbid.rejected"))
+    # 0.8.2: preloaded into the stock wired dio_manager (carplay-child.sh) so it no
+    # longer stops the wireless runtime's mDNS responder; kill() only.
+    binaries[PREFIX + "libpcm4-mdns-guard.so"] = arm_elf(pinned(shared, "mdns_guard"), "libpcm4-mdns-guard.so", (
+        b"/tmp/carplay_mdns_managed", b"/mnt/app/armle/usr/sbin/mdnsd", b"[mdns-guard] wired dio_manager stop"))
     alt = PREFIX + "libpcm4-carplay.so"
     if conf["alt_screen_wireless"] == "on":
         # One build for every region: it must carry the profile row of each.
@@ -563,7 +577,7 @@ def package(region, output):
             shell_gate(name, body)
     update_payload_manifest(files, tuple(n[len(PREFIX):] for n in binaries) + (BOOTCARD,)
                             + ((ALIGN,) if conf["iap2_align"] == "on" else ())
-                            + WIFI_AP_FILES + tuple(markers) + ("region.conf", conf["feature"]))
+                            + WIFI_AP_FILES + CLEANUP_FILES + tuple(markers) + ("region.conf", conf["feature"]))
     if carried - {name[len(PREFIX):] for name in files}:
         raise ValueError(f"Renamed files missing from this build: {sorted(carried - {n[len(PREFIX):] for n in files})}")
     update_payload_manifest(files, tuple(sorted(carried)))
@@ -1327,7 +1341,7 @@ if __name__ == "__main__":
     print("card", args.output.name, digest(args.output.read_bytes()))
     for name in (DAEMON, HOOK, PREFIX + "wireless/libsi_adapter.so", PREFIX + "wireless/btstack",
                  PREFIX + "pcm4-vdata", PREFIX + "pcm4-iap2-vehicle", PREFIX + "pcm4-exlap-probe",
-                 PREFIX + "libpcm4-iap2-rgd.so", PREFIX + "pcm4-mm-ipod",
+                 PREFIX + "libpcm4-iap2-rgd.so", PREFIX + "pcm4-mm-ipod", PREFIX + "libpcm4-mdns-guard.so",
                  PREFIX + "libpcm4-carplay.so", PREFIX + "wireless/smartphone_integrator",
                  PREFIX + "wireless/dio_manager", PREFIX + "region.conf"):
         if name in files:

@@ -28,16 +28,22 @@ Only one firmware profile is built and verified on the `mu1101-custom` branch:
 
 | Region | PCM4 Firmware (SW Train / MU) | Status in this fork |
 | --- | --- | --- |
-| CN | `MHI2_CN_POG11_P1101` / `MU1101` | Maintained & car-tested (base: upstream `v0.8.0`) |
+| CN | `MHI2_CN_POG11_P1101` / `MU1101` | Maintained & car-tested (base: upstream `v0.8.2` + `v0.8.3` branch) |
 
 Every card still checks the unit's exact firmware hashes before touching any file and refuses with zero changes on any mismatch.
 
-## Changes vs Upstream `v0.8.0`
+## Changes vs Upstream `v0.8.2` / `v0.8.3`
 
-- Upstream `v0.8.0` adopted the `rgd_hook.c` 1 Hz `rgd upd` deduplication (plus HMI `ClusterTbt` distance-only dedup and `first_pair.rs` pairing improvements), so this branch currently tracks upstream `v0.8.0` cleanly with zero component divergence.
-- **MU1101 local build & packaging workflow** (`local-mu1101/`, `wireless-us/package_region.py`, `wireless-us/card_parts.py`, `wireless-us/regions/mu1101.conf`):
-  - Support repacking directly from an activated GitHub `v0.8.0` MU1101 base card while keeping all GEM, ELF, Java 1.4, and SHA256 safety gates active.
-  - Add helper scripts under [`local-mu1101/`](local-mu1101/README.md) for local macOS (Docker + QNX 6.5 ARMv7 C/C++ & Rust toolchains) builds and MU1101 SD card packaging.
+- Includes all upstream `v0.8.2` + `v0.8.3` improvements:
+  - `btstack` graft `f5668610`: reads daemon frames while a send is in flight and closes a wedged RFCOMM send after 5 s (`TX_TIMEOUT_SECONDS`).
+  - Wired `0x4E0E` Bluetooth address capture (`libpcm4-iap2-rgd.so` + `usb_phone.rs`): unplugging USB dials the phone that was plugged in, plus wired cluster turn-by-turn RGD fixes.
+  - `libpcm4-mdns-guard.so`, `pcm4ac-carplay-cleanup.sh`, `runtime.sh` auto-restart on unexpected runtime exit, and `wireless-daemon` signal-sender logging (`SIGPIPE` ignored).
+- **MU1101-custom fixes & diagnostics on top:**
+  - **`wireless_runtime` (`gpl-source/wireless-runtime/wireless_runtime.c`)**: in `si_mode`, when the owned `mdnsd` child is still alive (`!reaped`) but `/var/run/mdnsd/mdnsd` IPC is lost (`ready == 2`, e.g. after wired `dio_manager`'s own `mdnsd` exits), stop the stale child and cleanly restart `mdnsd` instead of killing `wireless-daemon` with `exit=1`.
+  - **`runtime.sh` orphan `mdnsd` reaper**: once `carplay0` is torn down, `SIGKILL` any orphan wired `mdnsd` (`ppid != wireless_runtime`) and smoothly restart the managed `mdnsd` when idle so a single healthy `mdnsd` owns `/var/run/mdnsd` IPC and UDP 5353 exclusively.
+  - **`wireless-daemon` TCP RST fallback (`lib.rs`, `main.rs`)**: if `TYPE_DISCONNECTED` ever goes unacknowledged for 8 s with no active session, abort the local bridge socket with QNX `SO_LINGER {1, 0}` TCP RST as a belt-and-suspenders recovery path.
+  - **`collect-evidence.sh`**: adds read-only, MAC/name-redacted `mdns-net.txt` diagnostics.
+  - **MU1101 local build & packaging workflow** (`local-mu1101/`): build scripts for `hook`, `si-adapter`, `daemon`, `wireless_runtime`, and standalone MU1101 SD card packaging.
 
 ## Local Build & Packaging (MU1101)
 
@@ -84,4 +90,16 @@ This project is independent of Porsche, Audi, Volkswagen, Apple, and Harman.
 
 ## License
 
+<<<<<<< HEAD
 Project code is licensed under the **GNU General Public License, version 3 only (SPDX: GPL-3.0-only)**; see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). This license grants no rights to Porsche, Harman, Apple, or QNX firmware, libraries, or OEM classes.
+=======
+Project code is licensed under the **GNU General Public License, version 3 only
+(SPDX: GPL-3.0-only)**; see [LICENSE](LICENSE). Copyright 2026 the project
+contributors. See [NOTICE.md](NOTICE.md) for upstream references and
+attribution. Third-party notices and licenses still apply. This license grants
+no rights to Porsche, Harman, Apple or QNX firmware, libraries or OEM classes.
+
+[latest-release]: https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster/releases/latest
+[wireless-release]: https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster/releases/tag/v0.8.3
+[export-tool]: https://github.com/CorsairCat/mhi2-pcm4-carplay-alt-cluster/releases/download/v0.4.2/pcm4-export-porting-tool-v0.4.2-sd.zip
+>>>>>>> upstream/daemon-restart-mdns-cleanup

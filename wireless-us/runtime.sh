@@ -34,84 +34,9 @@ running || exit 0
 child=
 identity_dir=
 clear=0
-cleanup_target=${PCM4_CARPLAY_CLEANUP:-$prefix/etc/scripts/carplay_cleanup.sh}
-cleanup_link=${PCM4_CARPLAY_CLEANUP_LINK:-ln -sP}
-cleanup_overlay=$ram/carplay_cleanup.sh
-cleanup_stock=$ram/carplay_cleanup.stock.sh
-cleanup_active=0
-remove_cleanup_guard() {
-    if [ "$cleanup_active" = 1 ] && grep -q '^# pcm4ac-carplay-cleanup$' "$cleanup_target" 2>/dev/null; then
-        rm -f "$cleanup_target" 2>/dev/null || :
-    fi
-    rm -f "$cleanup_overlay" "$cleanup_overlay.tmp" "$cleanup_stock" "$cleanup_stock.tmp" 2>/dev/null || :
-    cleanup_active=0
-}
-install_cleanup_guard() {
-    [ ! -f "$state/mdns-cleanup-guard.disabled" ] || {
-        echo "$label CarPlay cleanup overlay disabled by mdns-cleanup-guard.disabled."
-        return 0
-    }
-    [ -f "$cleanup_target" ] || return 0
-    if grep -q '^# pcm4ac-carplay-cleanup$' "$cleanup_target" 2>/dev/null; then
-        cleanup_active=1
-        return 0
-    fi
-    if ! grep -q 'slay' "$cleanup_target" 2>/dev/null || ! grep -q 'mdnsd' "$cleanup_target" 2>/dev/null; then
-        echo "$label CarPlay cleanup script has unexpected content; left as is."
-        return 0
-    fi
-    cp "$cleanup_target" "$cleanup_stock.tmp" 2>/dev/null &&
-        chmod 755 "$cleanup_stock.tmp" &&
-        mv -f "$cleanup_stock.tmp" "$cleanup_stock" || {
-        rm -f "$cleanup_stock.tmp" 2>/dev/null
-        echo "$label Could not save stock carplay_cleanup.sh to RAM; left as is."
-        return 0
-    }
-    cat > "$cleanup_overlay.tmp" <<CLEANUP || {
-#!/bin/sh
-# pcm4ac-carplay-cleanup
-marker="$prefix/tmp/carplay_mdns_managed"
-if [ -r "\$marker" ]; then
-    pid=
-    IFS= read -r pid < "\$marker" || :
-    case \$pid in
-        ''|0|1|*[!0-9]*) ;;
-        *) if kill -0 "\$pid" 2>/dev/null; then
-               echo "[carplay-cleanup] wireless_runtime pid=\$pid manages mdnsd; skipping slay mdnsd" >> "$ram/runtime.log" 2>/dev/null || :
-               exit 0
-           fi ;;
-    esac
-fi
-if [ -x "$cleanup_stock" ]; then
-    exec /bin/sh "$cleanup_stock" "\$@"
-fi
-slay -f -s SIGTERM -m name mdnsd 2>/dev/null || :
-exit 0
-CLEANUP
-        rm -f "$cleanup_overlay.tmp" 2>/dev/null
-        echo "$label Could not stage carplay_cleanup.sh overlay in RAM; left as is."
-        return 0
-    }
-    chmod 755 "$cleanup_overlay.tmp" && mv -f "$cleanup_overlay.tmp" "$cleanup_overlay" || {
-        rm -f "$cleanup_overlay.tmp" 2>/dev/null
-        echo "$label Could not activate carplay_cleanup.sh overlay in RAM; left as is."
-        return 0
-    }
-    $cleanup_link "$cleanup_overlay" "$cleanup_target" 2>/dev/null || {
-        echo "$label Could not link RAM carplay_cleanup.sh overlay; stock kept."
-        return 0
-    }
-    if grep -q '^# pcm4ac-carplay-cleanup$' "$cleanup_target" 2>/dev/null; then
-        cleanup_active=1
-        echo "$label CarPlay cleanup overlay active (preserves wireless_runtime mdnsd during wired teardown)."
-    else
-        echo "$label CarPlay cleanup overlay did not take; stock kept."
-    fi
-}
 finish() {
     status=$?
     trap - 0
-    remove_cleanup_guard || :
     if [ "$clear" = 1 ] && ! sh "$root/pcm4ac-firewall.sh" close; then
         echo 'Could not clear the CarPlay PF anchor. Restart PCM.'
         status=78
@@ -291,12 +216,14 @@ IDENTITY
     echo "$label CarPlay fallback accessory identity verified."
 fi
 running || exit 0
+# 0.8.3: SI's CarPlay cleanup script slays every mdnsd after a wired session;
+# for this boot it skips that while our runtime owns the responder.
+if [ -f "$root/pcm4ac-carplay-cleanup.sh" ]; then
+    echo "$label $(sh "$root/pcm4ac-carplay-cleanup.sh" link 2>&1 | sed -n 1p)"
+fi
 clear=1
 sh "$root/pcm4ac-firewall.sh" open
 running || exit 0
-install_cleanup_guard || :
-"$root/wireless_runtime" "$root/wireless-daemon" &
-child=$!
 # Saved PF monitoring runs pfctl twice per check. Keep the 2 s liveness
 # poll but verify the live rules every 10 s during a session.
 # 0.6.17: the runtime log is in RAM and every writer appends to it (boot.sh
@@ -320,14 +247,12 @@ rotate_log() {
     rm -f "$log.head.new"
     echo "Runtime log rotated at ${size} bytes; the previous 3000 lines are in runtime.log.1." >> "$log"
 }
-# On PCM4, stock wired dio_manager runs without libcarplay_hook.so and spawns
-# its own daemonized mdnsd (ppid=1, MDNS_DIRECTLINK_IFACE=carplay0). On USB
-# unplug it kills /var/run/mdnsd/mdnsd.pid (which wireless_runtime has already
-# overwritten), leaving the wired mdnsd orphaned alongside wireless_runtime's
-# child. Once carplay0 is gone, SIGKILL any orphan mdnsd (so its SIGTERM
-# handler cannot unlink /var/run/mdnsd/mdnsd) and, when no wireless media
-# session is active, restart wireless_runtime's managed child cleanly so a
-# single healthy mdnsd owns /var/run/mdnsd IPC and UDP 5353 exclusively.
+# On PCM4, stock wired dio_manager runs without libcarplay_hook.so and may
+# spawn its own daemonized mdnsd (ppid=1, MDNS_DIRECTLINK_IFACE=carplay0).
+# Once carplay0 is gone, SIGKILL any orphan mdnsd (so its SIGTERM handler
+# cannot unlink /var/run/mdnsd/mdnsd) and, when no wireless media session is
+# active, restart wireless_runtime's managed child cleanly so a single healthy
+# mdnsd owns /var/run/mdnsd IPC and UDP 5353 exclusively.
 reap_orphan_mdns() {
     [ -n "$child" ] || return 0
     [ ! -f "$state/mdns-orphan-reap.disabled" ] || return 0
@@ -358,19 +283,48 @@ reap_orphan_mdns() {
         echo "[mdns-reap] SIGKILL orphan mdnsd ($orphans); keeping active managed mdnsd" >> "$log" 2>/dev/null || :
     fi
 }
-ticks=0
-while kill -0 "$child" 2>/dev/null && running; do
-    sleep 2
-    running || exit 0
-    reap_orphan_mdns || :
-    ticks=$((ticks + 1))
-    [ "$ticks" -ge 5 ] || continue
+# 0.8.3: an unexpected end of the runtime (the daemon died, as after a wired
+# release on MU1101 0.8.2) no longer ends wireless for the boot. The runtime
+# is started again, with a fresh mDNS responder and daemon, at most
+# restart_max times in a row; a runtime that stayed up steady_polls polls
+# (about 10 minutes) resets the count. No restart when wireless is being
+# stopped (resetting, or active gone), on a clean end (0), when another
+# runtime holds the lock (75) or on a configuration error (78).
+restart_max=${PCM4_RUNTIME_RESTARTS:-3}
+restart_delay=${PCM4_RUNTIME_RESTART_DELAY:-3}
+steady_polls=${PCM4_RUNTIME_STEADY_POLLS:-300}
+restarts=0
+while :; do
+    "$root/wireless_runtime" "$root/wireless-daemon" &
+    child=$!
     ticks=0
-    rotate_log || :
-    sh "$root/pcm4ac-firewall.sh" check || exit 78
+    polls=0
+    while kill -0 "$child" 2>/dev/null && running; do
+        sleep 2
+        running || exit 0
+        if command -v reap_orphan_mdns >/dev/null 2>&1; then
+            reap_orphan_mdns || :
+        fi
+        polls=$((polls + 1))
+        [ "$polls" -lt "$steady_polls" ] || restarts=0
+        ticks=$((ticks + 1))
+        [ "$ticks" -ge 5 ] || continue
+        ticks=0
+        rotate_log || :
+        sh "$root/pcm4ac-firewall.sh" check || exit 78
+    done
+    running || exit 0
+    result=0
+    wait "$child" || result=$?
+    child=
+    case $result in 0|75|78) exit "$result" ;; esac
+    if [ "$restarts" -ge "$restart_max" ]; then
+        echo "$label wireless runtime ended (status $result); not restarted again this boot ($restart_max restarts)."
+        exit "$result"
+    fi
+    restarts=$((restarts + 1))
+    echo "$label wireless runtime ended (status $result); restarting it ($restarts of $restart_max)."
+    sleep "$restart_delay"
+    running || exit 0
+    rm -f "$ram/session.verified" "$ram/session.media" "$ram"/session.*.new
 done
-running || exit 0
-result=0
-wait "$child" || result=$?
-child=
-exit "$result"
