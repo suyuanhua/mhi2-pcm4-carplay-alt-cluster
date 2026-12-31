@@ -320,10 +320,49 @@ rotate_log() {
     rm -f "$log.head.new"
     echo "Runtime log rotated at ${size} bytes; the previous 3000 lines are in runtime.log.1." >> "$log"
 }
+# On PCM4, stock wired dio_manager runs without libcarplay_hook.so and spawns
+# its own daemonized mdnsd (ppid=1, MDNS_DIRECTLINK_IFACE=carplay0). On USB
+# unplug it kills /var/run/mdnsd/mdnsd.pid (which wireless_runtime has already
+# overwritten), leaving the wired mdnsd orphaned alongside wireless_runtime's
+# child. Once carplay0 is gone, SIGKILL any orphan mdnsd (so its SIGTERM
+# handler cannot unlink /var/run/mdnsd/mdnsd) and, when no wireless media
+# session is active, restart wireless_runtime's managed child cleanly so a
+# single healthy mdnsd owns /var/run/mdnsd IPC and UDP 5353 exclusively.
+reap_orphan_mdns() {
+    [ -n "$child" ] || return 0
+    [ ! -f "$state/mdns-orphan-reap.disabled" ] || return 0
+    command -v pidin >/dev/null 2>&1 || return 0
+    if command -v ifconfig >/dev/null 2>&1 && ifconfig carplay0 >/dev/null 2>&1; then
+        return 0
+    fi
+    orphans=$(pidin -p mdnsd -f aen 2>/dev/null | awk -v parent="$child" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /(^|\/)mdnsd$/ && $1 > 1 && $2 != parent {
+            print $1
+        }
+    ') || return 0
+    [ -n "$orphans" ] || return 0
+    managed=$(pidin -p mdnsd -f aen 2>/dev/null | awk -v parent="$child" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /(^|\/)mdnsd$/ && $2 == parent {
+            print $1
+        }
+    ') || managed=
+    for opid in $orphans; do
+        kill -KILL "$opid" 2>/dev/null || :
+    done
+    if [ -n "$managed" ] && [ ! -f "$ram/session.media" ]; then
+        for mpid in $managed; do
+            kill -TERM "$mpid" 2>/dev/null || :
+        done
+        echo "[mdns-reap] SIGKILL orphan mdnsd ($orphans); restarting managed mdnsd ($managed) for clean IPC" >> "$log" 2>/dev/null || :
+    else
+        echo "[mdns-reap] SIGKILL orphan mdnsd ($orphans); keeping active managed mdnsd" >> "$log" 2>/dev/null || :
+    fi
+}
 ticks=0
 while kill -0 "$child" 2>/dev/null && running; do
     sleep 2
     running || exit 0
+    reap_orphan_mdns || :
     ticks=$((ticks + 1))
     [ "$ticks" -ge 5 ] || continue
     ticks=0

@@ -218,8 +218,10 @@ fi
     if command -v sloginfo >/dev/null 2>&1; then
         sloginfo -t 2>/dev/null | awk '
             BEGIN { hex = "[[:xdigit:]][[:xdigit:]]"; mac = hex ":" hex ":" hex ":" hex ":" hex ":" hex }
-            /mdnsd|mDNS|dnsmasq|carplay0|stopncm|carplay_cleanup/ {
+            /mDNSResponder|mdnsd|dnsmasq|stopncm|carplay_cleanup|Interface carplay0/ {
                 gsub(mac, "<redacted>")
+                gsub(/From=[^ ]+/, "From=<redacted>")
+                gsub(/D=0x[0-9A-Fa-f]+/, "D=<redacted>")
                 print substr($0, 1, 240)
             }
         ' | tail -n 80
