@@ -402,6 +402,11 @@ fn run() -> std::io::Result<()> {
             tunnel_listener.as_ref(),
             &mut tunnel,
         );
+        if matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::TimedOut) {
+            let rst_ok = abort_tcp_stream(&stream);
+            eprintln!("[bridge] aborting wedged bridge socket (SO_LINGER RST ok={rst_ok})");
+        }
+        drop(stream);
         let reset_err = receiver.reset().err();
         let peer_err = receiver.set_peer(None).err();
         if let Some(error) = reset_err {
@@ -416,6 +421,56 @@ fn run() -> std::io::Result<()> {
     }
 }
 
+/// Set SO_LINGER { l_onoff: 1, l_linger: 0 } so closing the local bridge TCP
+/// stream sends a TCP RST immediately. On QNX 6.5 io-pkt, this delivers
+/// POLLERR|POLLHUP into btstack graft's POLL_FAILURES check even while graft
+/// masks out POLLRDNORM (tx_busy == 1).
+#[cfg(any(target_os = "nto", target_os = "macos", target_os = "linux"))]
+fn abort_tcp_stream(stream: &std::net::TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct Linger {
+        l_onoff: i32,
+        l_linger: i32,
+    }
+    #[cfg(any(target_os = "nto", target_os = "macos"))]
+    const SOL_SOCKET: i32 = 0xffff;
+    #[cfg(any(target_os = "nto", target_os = "macos"))]
+    const SO_LINGER: i32 = 0x0080;
+    #[cfg(target_os = "linux")]
+    const SOL_SOCKET: i32 = 1;
+    #[cfg(target_os = "linux")]
+    const SO_LINGER: i32 = 13;
+    unsafe extern "C" {
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *const core::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+    }
+    let linger = Linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let rc = unsafe {
+        setsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_LINGER,
+            (&linger as *const Linger).cast(),
+            core::mem::size_of::<Linger>() as u32,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(not(any(target_os = "nto", target_os = "macos", target_os = "linux")))]
+fn abort_tcp_stream(_stream: &std::net::TcpStream) -> bool {
+    false
+}
+
 #[cfg(all(test, unix))]
 mod stamp_tests {
     #[test]
@@ -423,5 +478,20 @@ mod stamp_tests {
         assert_eq!(super::stamp::prefix(0), "[    0.000] ");
         assert_eq!(super::stamp::prefix(123_456), "[  123.456] ");
         assert_eq!(super::stamp::prefix(100_000_007), "[100000.007] ");
+    }
+
+    #[test]
+    fn abort_tcp_stream_sends_reset_to_peer() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(super::abort_tcp_stream(&server));
+        drop(server);
+        let mut buf = [0u8; 8];
+        let err = peer.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
     }
 }

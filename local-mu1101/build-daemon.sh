@@ -9,7 +9,7 @@ docker run --rm --platform=linux/amd64 \
   -v "$PWD":/src \
   -w /src \
   "$QNX_RUST_IMAGE" \
-  qnx-cargo build --release --locked \
+  /opt/rust/qnx-cargo build --locked \
     --manifest-path wireless/daemon/Cargo.toml \
     --bin wireless-daemon \
     --features local-only-without-uplink

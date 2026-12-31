@@ -1597,6 +1597,7 @@ fn handle_rfcomm_generation_change<S: Read + Write, A: control::AuthProvider>(
     cached_rfcomm_id: &mut CachedRfcommId,
     pending_connects: &mut PendingConnectSlots,
     rfcomm_disconnect_sent: &mut Option<(u32, u64)>,
+    rfcomm_disconnect_since: &mut Option<(u32, u64)>,
     #[cfg(any(test, target_os = "nto"))] connector: &mut carplay_control::ConnectorSlot<
         impl carplay_control::ConnectorOps,
     >,
@@ -1609,6 +1610,7 @@ fn handle_rfcomm_generation_change<S: Read + Write, A: control::AuthProvider>(
     cached_rfcomm_id.clear();
     pending_connects.clear_rfcomm();
     *rfcomm_disconnect_sent = None;
+    *rfcomm_disconnect_since = None;
     recovery.reset(link.generation());
     let mut triggered_bt_reconnect = false;
     if link.generation().is_some() {
@@ -1706,6 +1708,11 @@ pub fn serve_stream_with_tunnel_and_bss<S: Read + Write, A: control::AuthProvide
 }
 
 const RFCOMM_DISCONNECT_RETRY_MS: u64 = 5_000;
+/// If btstack graft never acknowledges TYPE_DISCONNECTED within this budget
+/// (e.g. graft.c masks POLLRDNORM while tx_busy == 1 after an unacked RF_SEND
+/// on a just-unplugged phone), abort the local bridge socket with TCP RST so
+/// graft hits bridge_broken -> disconnect_active -> clean reconnect.
+const RFCOMM_DISCONNECT_STUCK_MS: u64 = 8_000;
 
 /// 0.6.17: a "pair" tag makes the phone's next links eligible for the stall
 /// watchdog for this long (its first session normally starts well within it).
@@ -1739,6 +1746,31 @@ fn rfcomm_disconnect_due(sent: Option<(u32, u64)>, generation: u32, now_ms: u64)
             sent_gen != generation || now_ms.saturating_sub(sent_at) >= RFCOMM_DISCONNECT_RETRY_MS
         }
     }
+}
+
+fn record_rfcomm_disconnect(
+    sent: &mut Option<(u32, u64)>,
+    since: &mut Option<(u32, u64)>,
+    generation: u32,
+    now_ms: u64,
+) {
+    *sent = Some((generation, now_ms));
+    if !matches!(*since, Some((g, _)) if g == generation) {
+        *since = Some((generation, now_ms));
+    }
+}
+
+fn rfcomm_disconnect_stuck(
+    since: Option<(u32, u64)>,
+    generation: Option<u32>,
+    now_ms: u64,
+) -> Option<(u32, u64)> {
+    let (sent_gen, first_at) = since?;
+    if generation != Some(sent_gen) {
+        return None;
+    }
+    let waited_ms = now_ms.saturating_sub(first_at);
+    (waited_ms >= RFCOMM_DISCONNECT_STUCK_MS).then_some((sent_gen, waited_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1831,6 +1863,7 @@ fn serve_stream_inner<
     let mut cached_rfcomm_id = CachedRfcommId::default();
     let mut pending_connects = PendingConnectSlots::default();
     let mut rfcomm_disconnect_sent: Option<(u32, u64)> = None;
+    let mut rfcomm_disconnect_since: Option<(u32, u64)> = None;
     let mut location_watch = location_link::Watch::default();
     wifi_settle::set_policy_path(&policy_path);
     let cold_peers = recovery::read_eligible_peers(&policy_path);
@@ -1955,6 +1988,7 @@ fn serve_stream_inner<
                             &mut cached_rfcomm_id,
                             &mut pending_connects,
                             &mut rfcomm_disconnect_sent,
+                            &mut rfcomm_disconnect_since,
                             #[cfg(any(test, target_os = "nto"))]
                             &mut connector,
                         )?;
@@ -2354,7 +2388,12 @@ fn serve_stream_inner<
                 data: Vec::new(),
             };
             stream.write_all(&frame.encode()?)?;
-            rfcomm_disconnect_sent = Some((generation, now_ms));
+            record_rfcomm_disconnect(
+                &mut rfcomm_disconnect_sent,
+                &mut rfcomm_disconnect_since,
+                generation,
+                now_ms,
+            );
         }
         // 0.8.0: the redial after Ended waits while the car is paused (dropped at the pause).
         let ended_action = if matches!(car.state(), coordinator::Car::Paused(_)) {
@@ -2388,7 +2427,12 @@ fn serve_stream_inner<
                 data: Vec::new(),
             };
             stream.write_all(&frame.encode()?)?;
-            rfcomm_disconnect_sent = Some((generation, now_ms));
+            record_rfcomm_disconnect(
+                &mut rfcomm_disconnect_sent,
+                &mut rfcomm_disconnect_since,
+                generation,
+                now_ms,
+            );
             stall.schedule_redial(peer, now_ms);
         }
         // Dispatch any suspended or deferred Connect whenever BSS is ready (not
@@ -3118,7 +3162,12 @@ fn serve_stream_inner<
                             data: Vec::new(),
                         };
                         stream.write_all(&frame.encode()?)?;
-                        rfcomm_disconnect_sent = Some((generation, now_ms));
+                        record_rfcomm_disconnect(
+                            &mut rfcomm_disconnect_sent,
+                            &mut rfcomm_disconnect_since,
+                            generation,
+                            now_ms,
+                        );
                     }
                     let until = first_pair::pair_until(&pair_tagged, peer, now_ms, PAIR_TAG_MS);
                     pending_new_probe.defer(peer, now_ms, until, "its own link is being closed");
@@ -3239,7 +3288,12 @@ fn serve_stream_inner<
                     data: Vec::new(),
                 };
                 stream.write_all(&frame.encode()?)?;
-                rfcomm_disconnect_sent = Some((rfcomm_gen, now_ms));
+                record_rfcomm_disconnect(
+                    &mut rfcomm_disconnect_sent,
+                    &mut rfcomm_disconnect_since,
+                    rfcomm_gen,
+                    now_ms,
+                );
             }
         }
         let rfcomm_disconnecting = link.generation().is_some_and(|rfcomm_gen| {
@@ -3249,6 +3303,22 @@ fn serve_stream_inner<
             if !rfcomm_disconnecting {
                 stream.write_all(&frame.encode()?)?;
             }
+        }
+        if !wired_active
+            && !receiver.is_streaming()
+            && !receiver.is_media_active()
+            && !tunnel.is_authenticated()
+            && let Some((stuck_gen, waited_ms)) =
+                rfcomm_disconnect_stuck(rfcomm_disconnect_since, link.generation(), now_ms)
+        {
+            eprintln!(
+                "[bridge] RFCOMM disconnect gen={stuck_gen} unacknowledged after {waited_ms} ms (graft tx_busy stall); resetting bridge with TCP RST"
+            );
+            bt_runtime.set_rfcomm_active(None);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("RFCOMM disconnect gen={stuck_gen} unacknowledged after {waited_ms} ms"),
+            ));
         }
         // 0.8.0: the phone lifecycle (log, and the budgets reset on Steady).
         {
@@ -3354,6 +3424,7 @@ fn serve_stream_inner<
                     &mut cached_rfcomm_id,
                     &mut pending_connects,
                     &mut rfcomm_disconnect_sent,
+                    &mut rfcomm_disconnect_since,
                     #[cfg(any(test, target_os = "nto"))]
                     &mut connector,
                 )?;
@@ -6378,5 +6449,31 @@ mod cn_reconnect_phone_test {
     #[test]
     fn phone_reconnect_keeps_offer_past_cleanup_warning() {
         run_phone(true);
+    }
+
+    #[test]
+    fn rfcomm_disconnect_stuck_tracks_first_send_and_triggers_after_deadline() {
+        let mut sent = None;
+        let mut since = None;
+        record_rfcomm_disconnect(&mut sent, &mut since, 1, 10_000);
+        assert_eq!(sent, Some((1, 10_000)));
+        assert_eq!(since, Some((1, 10_000)));
+        assert_eq!(rfcomm_disconnect_stuck(since, Some(1), 17_999), None);
+
+        // Retry updates `sent` but preserves the first request time in `since`.
+        record_rfcomm_disconnect(&mut sent, &mut since, 1, 15_000);
+        assert_eq!(sent, Some((1, 15_000)));
+        assert_eq!(since, Some((1, 10_000)));
+        assert_eq!(rfcomm_disconnect_stuck(since, Some(1), 18_000), Some((1, 8_000)));
+
+        // Different or closed generation never triggers.
+        assert_eq!(rfcomm_disconnect_stuck(since, None, 25_000), None);
+        assert_eq!(rfcomm_disconnect_stuck(since, Some(2), 25_000), None);
+
+        // New generation resets `since`.
+        record_rfcomm_disconnect(&mut sent, &mut since, 2, 20_000);
+        assert_eq!(since, Some((2, 20_000)));
+        assert_eq!(rfcomm_disconnect_stuck(since, Some(2), 27_999), None);
+        assert_eq!(rfcomm_disconnect_stuck(since, Some(2), 28_000), Some((2, 8_000)));
     }
 }

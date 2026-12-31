@@ -34,9 +34,84 @@ running || exit 0
 child=
 identity_dir=
 clear=0
+cleanup_target=${PCM4_CARPLAY_CLEANUP:-$prefix/etc/scripts/carplay_cleanup.sh}
+cleanup_link=${PCM4_CARPLAY_CLEANUP_LINK:-ln -sP}
+cleanup_overlay=$ram/carplay_cleanup.sh
+cleanup_stock=$ram/carplay_cleanup.stock.sh
+cleanup_active=0
+remove_cleanup_guard() {
+    if [ "$cleanup_active" = 1 ] && grep -q '^# pcm4ac-carplay-cleanup$' "$cleanup_target" 2>/dev/null; then
+        rm -f "$cleanup_target" 2>/dev/null || :
+    fi
+    rm -f "$cleanup_overlay" "$cleanup_overlay.tmp" "$cleanup_stock" "$cleanup_stock.tmp" 2>/dev/null || :
+    cleanup_active=0
+}
+install_cleanup_guard() {
+    [ ! -f "$state/mdns-cleanup-guard.disabled" ] || {
+        echo "$label CarPlay cleanup overlay disabled by mdns-cleanup-guard.disabled."
+        return 0
+    }
+    [ -f "$cleanup_target" ] || return 0
+    if grep -q '^# pcm4ac-carplay-cleanup$' "$cleanup_target" 2>/dev/null; then
+        cleanup_active=1
+        return 0
+    fi
+    if ! grep -q 'slay' "$cleanup_target" 2>/dev/null || ! grep -q 'mdnsd' "$cleanup_target" 2>/dev/null; then
+        echo "$label CarPlay cleanup script has unexpected content; left as is."
+        return 0
+    fi
+    cp "$cleanup_target" "$cleanup_stock.tmp" 2>/dev/null &&
+        chmod 755 "$cleanup_stock.tmp" &&
+        mv -f "$cleanup_stock.tmp" "$cleanup_stock" || {
+        rm -f "$cleanup_stock.tmp" 2>/dev/null
+        echo "$label Could not save stock carplay_cleanup.sh to RAM; left as is."
+        return 0
+    }
+    cat > "$cleanup_overlay.tmp" <<CLEANUP || {
+#!/bin/sh
+# pcm4ac-carplay-cleanup
+marker="$prefix/tmp/carplay_mdns_managed"
+if [ -r "\$marker" ]; then
+    pid=
+    IFS= read -r pid < "\$marker" || :
+    case \$pid in
+        ''|0|1|*[!0-9]*) ;;
+        *) if kill -0 "\$pid" 2>/dev/null; then
+               echo "[carplay-cleanup] wireless_runtime pid=\$pid manages mdnsd; skipping slay mdnsd" >> "$ram/runtime.log" 2>/dev/null || :
+               exit 0
+           fi ;;
+    esac
+fi
+if [ -x "$cleanup_stock" ]; then
+    exec /bin/sh "$cleanup_stock" "\$@"
+fi
+slay -f -s SIGTERM -m name mdnsd 2>/dev/null || :
+exit 0
+CLEANUP
+        rm -f "$cleanup_overlay.tmp" 2>/dev/null
+        echo "$label Could not stage carplay_cleanup.sh overlay in RAM; left as is."
+        return 0
+    }
+    chmod 755 "$cleanup_overlay.tmp" && mv -f "$cleanup_overlay.tmp" "$cleanup_overlay" || {
+        rm -f "$cleanup_overlay.tmp" 2>/dev/null
+        echo "$label Could not activate carplay_cleanup.sh overlay in RAM; left as is."
+        return 0
+    }
+    $cleanup_link "$cleanup_overlay" "$cleanup_target" 2>/dev/null || {
+        echo "$label Could not link RAM carplay_cleanup.sh overlay; stock kept."
+        return 0
+    }
+    if grep -q '^# pcm4ac-carplay-cleanup$' "$cleanup_target" 2>/dev/null; then
+        cleanup_active=1
+        echo "$label CarPlay cleanup overlay active (preserves wireless_runtime mdnsd during wired teardown)."
+    else
+        echo "$label CarPlay cleanup overlay did not take; stock kept."
+    fi
+}
 finish() {
     status=$?
     trap - 0
+    remove_cleanup_guard || :
     if [ "$clear" = 1 ] && ! sh "$root/pcm4ac-firewall.sh" close; then
         echo 'Could not clear the CarPlay PF anchor. Restart PCM.'
         status=78
@@ -219,6 +294,7 @@ running || exit 0
 clear=1
 sh "$root/pcm4ac-firewall.sh" open
 running || exit 0
+install_cleanup_guard || :
 "$root/wireless_runtime" "$root/wireless-daemon" &
 child=$!
 # Saved PF monitoring runs pfctl twice per check. Keep the 2 s liveness
