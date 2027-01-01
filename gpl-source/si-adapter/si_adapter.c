@@ -240,6 +240,10 @@ SI_EXPORT int spawn(const char *path, int fd_count, const int *fd_map,
             (si_envv_path_matches(path,"/mnt/app/eso/bin/apps/dio_manager") ||
              si_envv_path_matches(path,"/eso/bin/apps/dio_manager") ||
              (path && !strcmp(path,"dio_manager")));
+        const int pcm4_gal = si_guard_is_pcm4() &&
+            (si_envv_path_matches(path,"/mnt/app/eso/bin/apps/gal") ||
+             si_envv_path_matches(path,"/eso/bin/apps/gal") ||
+             (path && !strcmp(path,"gal")));
         if (pcm4_child) match = 1;
         static const char *clean_entries[SI_ENVV_MAX_ENTRIES+1];
         int clean_count=0, clean_dropped=0, clean_added=0;
@@ -249,6 +253,34 @@ SI_EXPORT int spawn(const char *path, int fd_count, const int *fd_map,
         }
         envp=(char *const *)clean_entries;
         uint32_t session=0, link=0;
+        int child_app = (pcm4_gal && g_stat.published) ? si_native_child_app() : -1;
+        int gal_transport = (pcm4_gal && child_app == 1 && g_stat.published) ? si_native_child_transport() : 0;
+        int gal_admitted = (gal_transport == 1 && g_cfg.wireless && si_control_child(&session, &link));
+        if (pcm4_gal && gal_admitted) {
+            const char *gal_inject[6];
+            int gi = 0;
+            char g_epoch[64], g_session[64], g_link[64], g_parent[64];
+            gal_inject[gi++] = "LD_PRELOAD=/mnt/app/root/pcm4-wireless/libgal_wifi_shim.so";
+            gal_inject[gi++] = "AA_STREAM_SOCKET=/ramdisk/var/run/pcm4-wireless/aa-stream.sock";
+            snprintf(g_epoch, sizeof(g_epoch), "CP_SI_EPOCH=%llx", (unsigned long long)si_control_epoch());
+            snprintf(g_session, sizeof(g_session), "CP_SI_SESSION=%u", session);
+            snprintf(g_link, sizeof(g_link), "CP_SI_LINK=%u", link);
+            snprintf(g_parent, sizeof(g_parent), "CP_SI_PARENT_PID=%ld", (long)getpid());
+            gal_inject[gi++] = g_epoch;
+            gal_inject[gi++] = g_session;
+            gal_inject[gi++] = g_link;
+            gal_inject[gi++] = g_parent;
+            int gcount = 0, gdrop = 0, gapp = 0;
+            if (si_envv_apply(envp, "CARPLAY_SI_HOOK", 1, gal_inject, gi,
+                              arena, sizeof(arena), entries, &gcount, &gdrop, &gapp) != 0) {
+                pthread_mutex_unlock(&g_spawn_lock); errno = E2BIG; return -1;
+            }
+            log_line("spawn %s (wireless AA shim): injected=%d", path ? path : "?", gapp);
+            int grc = real_spawn(path, fd_count, fd_map, inherit, argv, (char *const *)entries);
+            if (grc > 0) si_control_child_started(session, (uint32_t)grc);
+            pthread_mutex_unlock(&g_spawn_lock);
+            return grc;
+        }
         int transport=match && g_stat.published ? si_native_child_transport():0;
         int admitted=transport==1 && g_cfg.wireless && si_control_child(&session,&link);
         int mode=si_envv_child_mode(transport,g_cfg.wireless,admitted);
@@ -681,6 +713,62 @@ static uint64_t deadline_ms(void) {
     if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
     return (uint64_t)t.tv_sec*1000+(unsigned)t.tv_nsec/1000000;
 }
+static void put_le32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+static void handle_aa_wire(int fd, const char *prefix, size_t received) {
+    unsigned char frame[128];
+    if (received > sizeof(frame)) return;
+    memcpy(frame, prefix, received);
+    uint64_t deadline = deadline_ms() + 1500;
+    while (received < sizeof(frame)) {
+        if (deadline_ms() >= deadline) return;
+        ssize_t n = recv(fd, frame + received, sizeof(frame) - received, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return;
+        received += (size_t)n;
+    }
+    uint8_t op = frame[4];
+    char key[SI_PHONE_KEY_SIZE];
+    char name[SI_PHONE_NAME_SIZE];
+    memcpy(key, frame + 5, SI_PHONE_KEY_SIZE - 1); key[SI_PHONE_KEY_SIZE - 1] = 0;
+    memcpy(name, frame + 37, sizeof(frame) - 37); name[sizeof(frame) - 37] = 0;
+    struct si_reply reply;
+    memset(&reply, 0, sizeof(reply));
+    reply.result = SI_UNAVAILABLE;
+    if (g_cfg.wireless) {
+        unsigned slot = 0;
+        if (si_control_submit_aa(op, key, name, &slot, &reply)) {
+            if (enqueue_adapter_job(slot, SI_JOB_OP_CONTROL)) si_control_reject(slot);
+            deadline = deadline_ms() + 1500;
+            do {
+                si_control_result(slot, &reply);
+                if (reply.result != SI_PENDING) break;
+                usleep(10000);
+            } while (deadline_ms() < deadline);
+        }
+    }
+    unsigned char out[64];
+    memset(out, 0, sizeof(out));
+    memcpy(out, "AAR1", 4);
+    out[4] = op;
+    put_le32(out + 8, reply.result);
+    put_le32(out + 12, reply.device_id);
+    put_le32(out + 16, (uint32_t)reply.app);
+    put_le32(out + 20, (uint32_t)reply.app_state);
+    put_le32(out + 24, reply.active_device);
+    put_le32(out + 28, reply.child_pid);
+    size_t sent = 0; deadline = deadline_ms() + 1000;
+    while (sent < sizeof(out) && deadline_ms() < deadline) {
+        ssize_t n = send(fd, out + sent, sizeof(out) - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
 static void handle_wire(int fd, const char *prefix, size_t received) {
     unsigned char frame[SI_WIRE_SIZE];
     if (received>sizeof(frame)) return;
@@ -730,6 +818,9 @@ static void handle_client(int fd) {
                      0);
     if (n <= 0) return;
 #ifdef SI_STAGE2
+    if (!memcmp(buf,"AAW1",(size_t)n<4?(size_t)n:4)) {
+        handle_aa_wire(fd,buf,(size_t)n); return;
+    }
     if (!memcmp(buf,"SIW2",(size_t)n<4?(size_t)n:4) ||
         !memcmp(buf,"SIA3",(size_t)n<4?(size_t)n:4)) {
         handle_wire(fd,buf,(size_t)n); return;

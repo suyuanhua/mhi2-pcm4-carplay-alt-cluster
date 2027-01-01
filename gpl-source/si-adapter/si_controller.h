@@ -58,6 +58,8 @@ int si_control_iap1_file_hold(const char *path);
 void si_control_iap1_counts(unsigned *held, unsigned *file_held);
 int si_control_cleanup_begun(void *ctx);
 int si_control_submit_child_state(const struct si_child_state *,unsigned *,struct si_reply *);
+int si_control_submit_aa(uint8_t op, const char *key, const char *name, unsigned *slot, struct si_reply *r);
+int si_native_child_app(void);
 /* Test/diagnostic hooks for cold-start last_used clock and policy inspection. */
 void si_control_set_clock_for_test(uint64_t (*fn)(void));
 void si_control_set_hmi_settle_for_test(uint64_t ms);

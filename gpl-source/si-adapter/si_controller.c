@@ -13,7 +13,7 @@ struct phone {
     char key[SI_PHONE_KEY_SIZE], name[SI_PHONE_NAME_SIZE];
     uint32_t id, daemon, link, session, child;
     uint32_t state_sequence;
-    int present, removing, media_cancelled;
+    int present, removing, media_cancelled, is_gal;
     uint64_t seen_ms;
     /* When SI first published this record to the HMI (DSI
      * updateDiscoveredDevices). seen_ms moves on every request. */
@@ -66,6 +66,7 @@ static struct {
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t (*test_clock_fn)(void);
 #define SI_CHILD_EVENT 8u
+#define SI_AA_EVENT 13u
 uint64_t si_control_epoch(void) { return control.epoch; }
 
 void si_control_set_hmi_settle_for_test(uint64_t ms) {
@@ -246,6 +247,33 @@ rejected:
     pthread_mutex_unlock(&lock);return 0;
 }
 
+int si_control_submit_aa(uint8_t op, const char *key, const char *name, unsigned *slot, struct si_reply *r) {
+    pthread_mutex_lock(&lock);
+    memset(r,0,sizeof(*r)); r->operation=SI_AA_EVENT; r->request_id=op;
+    struct phone *p=key && key[0] ? phone_by_key(key) : phone_by_id(control.active);
+    fill(r,p);
+    if (op<1 || op>3 || (op!=3 && (!key || strncmp(key,"aa:",3)!=0))) {
+        r->result=SI_BAD_REQUEST; pthread_mutex_unlock(&lock); return 0;
+    }
+    if (op==3) { r->result=SI_OK; pthread_mutex_unlock(&lock); return 0; }
+    unsigned chosen=SI_CONTROL_REQUESTS; uint64_t oldest=UINT64_MAX;
+    for (unsigned i=0;i<SI_CONTROL_REQUESTS;++i) {
+        struct transaction *t=&control.requests[i];
+        if (!t->state) { chosen=i; break; }
+        if (t->state==3 && t->serial<oldest) { oldest=t->serial; chosen=i; }
+    }
+    if (chosen==SI_CONTROL_REQUESTS) { r->result=SI_BUSY; pthread_mutex_unlock(&lock); return 0; }
+    struct transaction *t=&control.requests[chosen];
+    memset(t,0,sizeof(*t));
+    t->request.operation=SI_AA_EVENT;
+    t->request.event_kind=op;
+    t->request.si_epoch=control.epoch;
+    snprintf(t->request.phone_key,sizeof(t->request.phone_key),"%s",key);
+    snprintf(t->request.name,sizeof(t->request.name),"%s",(name&&name[0])?name:"Android Auto");
+    t->reply=*r; t->reply.result=SI_PENDING; t->serial=++control.serial; t->state=1;
+    *slot=chosen; *r=t->reply;
+    pthread_mutex_unlock(&lock); return 1;
+}
 /* Only the controller thread calls execute/tick and native operations. Never
  * hold the bookkeeping mutex across a native call: prepare and spawn reenter. */
 int si_control_media_target(struct si_media_target *out) {
@@ -499,6 +527,96 @@ void si_control_execute(unsigned slot, void *ctx) {
     pthread_mutex_lock(&lock);
     struct phone *p=phone_by_key(r.phone_key);
     unsigned result=SI_OK;
+    if(r.operation==SI_AA_EVENT) {
+        uint32_t op=r.event_kind;
+        uint32_t id=p?p->id:0;
+        uint64_t tnow=now_ms();
+        int already=control.native.app!=-1 && control.native.device==id && id!=0;
+        if (op==2u) { /* AA_STOP */
+            if (!p) {
+                pthread_mutex_unlock(&lock);
+                result=SI_OK;
+            } else if (already) {
+                p->removing=1;
+                pthread_mutex_unlock(&lock);
+                result=(unsigned)control.ops.cancel(ctx,id);
+            } else if (p->present) {
+                pthread_mutex_unlock(&lock);
+                result=(unsigned)control.ops.remove(ctx,id);
+                if (result==SI_OK) {
+                    pthread_mutex_lock(&lock);
+                    p->present=0; p->removing=0;
+                    if (control.active==id) control.active=0;
+                    pthread_mutex_unlock(&lock);
+                }
+            } else {
+                pthread_mutex_unlock(&lock);
+                result=SI_OK;
+            }
+            si_control_tick(ctx);
+            pthread_mutex_lock(&lock); t->state=3; t->reply.result=result; fill(&t->reply,p);
+            pthread_mutex_unlock(&lock); return;
+        }
+        /* AA_ACTIVATE */
+        if (control.wired_pending || control.wired_draining) result=SI_UNAVAILABLE;
+        else if (!control.policy.wireless_enabled) result=SI_DENIED;
+        else if (control.native.app!=-1 && control.native.device!=id) result=SI_BUSY;
+        else if (control.active && control.active!=id) result=SI_BUSY;
+        if (result==SI_OK) {
+            if (!p) for (unsigned i=0;i<SI_CONTROL_PHONES;++i) {
+                if (!control.phones[i].key[0]) { p=&control.phones[i]; break; }
+            }
+            if (!p) result=SI_BUSY;
+            else if (!p->present || !p->id) {
+                p->removing=0;
+                pthread_mutex_unlock(&lock);
+                result=(unsigned)control.ops.upsert(ctx,&id,r.phone_key,r.name);
+                if (result==SI_OK) {
+                    uint64_t tpub=now_ms();
+                    pthread_mutex_lock(&lock);
+                    snprintf(p->key,sizeof(p->key),"%s",r.phone_key);
+                    snprintf(p->name,sizeof(p->name),"%s",r.name);
+                    p->id=id; p->present=1; p->removing=0; p->is_gal=1;
+                    p->daemon=0; p->link=1; p->seen_ms=tpub;
+                    p->published_ms=tpub?tpub:1;
+                    if (!control.first_seen_ms) control.first_seen_ms=tpub;
+                    fprintf(stderr,"[si-aa] upserted wireless GAL device=%u; settling HMI\n",(unsigned)id);
+                    pthread_mutex_unlock(&lock);
+                    result=SI_BUSY;
+                }
+                si_control_tick(ctx);
+                pthread_mutex_lock(&lock); t->state=3; t->reply.result=result; fill(&t->reply,p);
+                pthread_mutex_unlock(&lock); return;
+            } else if (p->removing) {
+                result=SI_BUSY;
+            } else if (p->published_ms && tnow>=p->published_ms && tnow-p->published_ms<hmi_settle_ms) {
+                p->seen_ms=tnow;
+                result=SI_BUSY;
+            } else if (already) {
+                p->seen_ms=tnow;
+                result=SI_OK;
+            } else if (control.generation==UINT32_MAX) {
+                result=SI_UNAVAILABLE;
+            } else {
+                p->is_gal=1;
+                p->seen_ms=tnow;
+                p->session=++control.generation;
+                p->media_cancelled=0;
+                control.active=id;
+                control.activating_device=id;
+                pthread_mutex_unlock(&lock);
+                fprintf(stderr,"[si-aa] activating wireless GAL device=%u (app=1)\n",(unsigned)id);
+                result=(unsigned)control.ops.activate(ctx,id,1u);
+                pthread_mutex_lock(&lock);
+                control.activating_device=0;
+                if (result!=SI_OK && control.active==id) control.active=0;
+            }
+        }
+        pthread_mutex_unlock(&lock);
+        si_control_tick(ctx);
+        pthread_mutex_lock(&lock); t->state=3; t->reply.result=result; fill(&t->reply,p);
+        pthread_mutex_unlock(&lock); return;
+    }
     if(r.operation==SI_CHILD_EVENT) {
         int valid=p&&control.active==p->id&&r.si_epoch==control.epoch&&
             p->session==r.session_generation&&p->link==r.link_generation&&
@@ -547,6 +665,8 @@ void si_control_execute(unsigned slot, void *ctx) {
     } else if (r.operation!=SI_HELLO && r.operation!=SI_SNAPSHOT && !p) result=SI_NOT_FOUND;
     else if (p && r.operation!=SI_HELLO && r.operation!=SI_SNAPSHOT &&
              (p->daemon!=r.daemon_epoch || p->link!=r.link_generation)) result=SI_STALE;
+    /* Do not confuse an internal AA_EVENT phone slot with CarPlay stale checks. */
+    if (result==SI_OK && p && r.operation==SI_UPSERT_PHONE) p->is_gal=0;
     if (result==SI_OK && p && r.operation!=SI_UPSERT_PHONE) p->seen_ms=now_ms();
     uint32_t id=p?p->id:0;
     uint32_t handover_cancel=0;

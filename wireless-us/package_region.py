@@ -93,6 +93,7 @@ REGION_KEYS = {
 }
 SHARED_KEYS = {f"{name}{suffix}" for name in ("daemon", "vdata", "iap2_vehicle", "exlap_probe", "hook", "si_adapter",
                                                "alt_screen_lib", "iap2_rgd", "mm_ipod_launcher", "mdnsd_wireless",
+                                               "gal_wifi_shim",
                                                "uaputl_5eac78c3", "uaputl_e0bf1966")
                for suffix in ("", "_sha256")} | {"version"}
 # Release version of the wireless card (MAJOR.MINOR.PATCH; 0.5.0 = the former
@@ -511,6 +512,8 @@ def package(region, output):
     binaries[PREFIX + "pcm4ac-mdnsd"] = arm_elf(pinned(shared, "mdnsd_wireless"), "pcm4ac-mdnsd", (
         b"/var/run/mdnsw/mdnsd\0", b"/var/run/mdnsw/mdnsd.pid\0", b"uap0\0"),
         absent=(b"/var/run/mdnsd/", b"MDNS_DIRECTLINK_IFACE"))
+    binaries[PREFIX + "libgal_wifi_shim.so"] = arm_elf(pinned(shared, "gal_wifi_shim"), "libgal_wifi_shim.so", (
+        b"aa-stream.sock", b"WIRELESSAA01", b"[gal-shim]"))
     alt = PREFIX + "libpcm4-carplay.so"
     if conf["alt_screen_wireless"] == "on":
         # One build for every region: it must carry the profile row of each.
@@ -1335,6 +1338,7 @@ if __name__ == "__main__":
     for name in (DAEMON, HOOK, PREFIX + "wireless/libsi_adapter.so", PREFIX + "wireless/btstack",
                  PREFIX + "pcm4-vdata", PREFIX + "pcm4-iap2-vehicle", PREFIX + "pcm4-exlap-probe",
                  PREFIX + "libpcm4-iap2-rgd.so", PREFIX + "pcm4-mm-ipod", PREFIX + "pcm4ac-mdnsd",
+                 PREFIX + "libgal_wifi_shim.so",
                  PREFIX + "libpcm4-carplay.so", PREFIX + "wireless/smartphone_integrator",
                  PREFIX + "wireless/dio_manager", PREFIX + "region.conf"):
         if name in files:

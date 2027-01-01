@@ -108,6 +108,9 @@ if [ -f "$root/pcm4ac-pairing-retry" ] && command -v sloginfo >/dev/null 2>&1; t
         }
     ' | tail -n 160 > "$out/bluetooth-graft.txt"
 fi
+if [ -f "$prefix/tmp/gal_wifi_shim.log" ] && [ ! -L "$prefix/tmp/gal_wifi_shim.log" ]; then
+    tail -n 300 "$prefix/tmp/gal_wifi_shim.log" > "$out/gal-wifi-shim.txt"
+fi
 if [ -f "$(installed_file hmi-callback)" ]; then
     if [ -f "$prefix/tmp/pcm4-bt-callback.log" ] && [ ! -L "$prefix/tmp/pcm4-bt-callback.log" ]; then
         tail -n 500 "$prefix/tmp/pcm4-bt-callback.log" > "$out/bluetooth-callback.txt"

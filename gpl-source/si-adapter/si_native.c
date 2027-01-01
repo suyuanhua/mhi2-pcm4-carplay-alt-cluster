@@ -89,6 +89,7 @@ static int receiver_available(void) {
     return ok && (held.l_type==F_UNLCK ||
         (held.l_pid>1 && (uint32_t)held.l_pid==si_control_owner_pid()));
 }
+static int is_gal_key(const char *k) { return k && strncmp(k, "aa:", 3) == 0; }
 static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
     const struct si_cave_header *h=hdr();
     if (!h) return SI_UNAVAILABLE;
@@ -98,11 +99,12 @@ static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
         if (get(record,layout()->transport)!=2) return SI_NOT_TAKEN;
         string_set((char *)record+layout()->name,name); publish(ctx); return SI_OK;
     }
+    const int is_gal = is_gal_key(key);
     union { uint64_t alignment; unsigned char bytes[RECORD_SIZE]; } temporary;
     memset(&temporary,0,sizeof(temporary));
     ((void (*)(void *))(uintptr_t)h->record_ctor)(temporary.bytes);
     void *info=temporary.bytes+8;
-    *(uint16_t *)((char *)info+8)=0x05ac;
+    *(uint16_t *)((char *)info+8)=is_gal?0x18d1:0x05ac;
     const int pcm4 = si_guard_is_pcm4();
     const unsigned name_offset = pcm4 ? 24 : 28;
     const unsigned strings = pcm4 ? 3 : 4;
@@ -111,15 +113,16 @@ static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
     string_set(native_name,name);
     string_set(native_key,key);
     uint32_t native_id;
+    const uint32_t type_mask = is_gal ? 4u : 2u;
     if (pcm4) {
         /* The stock caller passes the ID key and mutable display name separately. */
         put(info,0x10,2);
-        put(info,0x14,2);
+        put(info,0x14,type_mask);
         native_id = ((uint32_t (*)(void *,void *,void *))(uintptr_t)h->upsert)
             (dp,native_key,native_name);
     } else {
         put(info,20,2);
-        put(info,24,2);
+        put(info,24,type_mask);
         put(info,188,0);
         put(info,192,0);
         native_id = ((uint32_t (*)(void *,void *))(uintptr_t)h->upsert)(dp,info);
@@ -156,7 +159,7 @@ static int activate(void *ctx, uint32_t id, uint32_t app) {
     void *dp=data(ctx);
     if (!find(dp,id)) return SI_NOT_FOUND;
     if ((int32_t)get(dp,layout()->active_app)!=-1 && get(dp,layout()->active_device)!=id) return SI_BUSY;
-    if (!receiver_available()) return SI_BUSY;
+    if (app==0 && !receiver_available()) return SI_BUSY;
     ((void (*)(void *,uint32_t,uint32_t))(uintptr_t)h->connect_fn)(ptr(c->controller),id,app);
     return get(dp,layout()->active_device)==id && get(dp,layout()->active_app)==app ? SI_OK:SI_NOT_TAKEN;
 }
@@ -227,11 +230,20 @@ int si_native_child_transport(void) {
     uint32_t controller=get(ptr(h->controller_ptr),0);
     if (!controller) return -1;
     void *dp=ptr(controller+DP_OFF);
-    if (get(dp,layout()->active_app)!=0) return -1;
+    int32_t app=(int32_t)get(dp,layout()->active_app);
+    if (app!=0 && app!=1) return -1;
     uint32_t id=get(dp,layout()->active_device); void *r=find(dp,id);
     if (r && get(r,layout()->transport)==1) return 0;
     if (si_control_wireless(id) || (r && get(r,layout()->transport)==2)) return 1;
     return -1;
+}
+int si_native_child_app(void) {
+    const struct si_cave_header *h=hdr();
+    if (!h) return -1;
+    uint32_t controller=get(ptr(h->controller_ptr),0);
+    if (!controller) return -1;
+    void *dp=ptr(controller+DP_OFF);
+    return (int32_t)get(dp,layout()->active_app);
 }
 
 static int wireless_handler(void *handler, uint32_t *id) {
@@ -254,8 +266,10 @@ int32_t si_native_prepare(void *h, uint32_t retry, uint32_t unused) {
     const struct si_cave_header *ch=hdr();
     (void)unused; uint32_t id;
     if (!ch || !wireless_handler(h,&id)) return 0;
-    if (!receiver_available() || !si_control_prepare(id)) { event(h,11); return 1; }
-    void *dp=ptr(get(h,40)); put(dp,layout()->connection_flags,0);
+    void *dp=ptr(get(h,40));
+    int32_t app=(int32_t)get(dp,layout()->active_app);
+    if ((app==0 && !receiver_available()) || !si_control_prepare(id)) { event(h,11); return 1; }
+    put(dp,layout()->connection_flags,0);
     reset_jobs(h,retry?3u:1u);
     if (!retry) event(h,16);
     ((void (*)(void *,int))(uintptr_t)ch->handler_kick)(h,1);
@@ -278,7 +292,9 @@ int32_t si_native_connect(void *controller, uint32_t device, uint32_t app) {
     struct si_native_context ctx={(uint32_t)(uintptr_t)controller,get(controller,si_guard_controller_impl_offset())};
     void *dp=data(&ctx), *r=find(dp,device);
     if (r && get(r,layout()->transport)==2) {
-        if (app!=0) return 1;
+        uint32_t mask=get(r,28);
+        int ok_app=(app==0 && (mask&2u)) || (app==1 && (mask&4u));
+        if (!ok_app) return 1;
         return si_control_connect_wireless(&ctx, device) ? 0 : 1;
     }
     if (!r || get(r,layout()->transport)!=1 || app>3 ||
