@@ -8,9 +8,12 @@ typedef unsigned int u32;
 
 #define MAX_DATA 5035u
 #define QUEUE_SLOTS 8u
+#define AA_MAX_DATA 1024u
+#define AA_QUEUE_SLOTS 8u
 #define STATE_ADDR 0x510000u
 #define STATE_BYTES 0x20000u
 #define BRIDGE_PORT 57342u
+#define AA_BRIDGE_PORT 57343u
 #define FRAME_DATA 2u
 #define FRAME_CONNECTED 1u
 #define FRAME_DISCONNECTED 3u
@@ -52,6 +55,7 @@ enum DialPhase { DIAL_IDLE, DIAL_ACL, DIAL_SDP, DIAL_OPEN, DIAL_OPEN_RETRY };
 struct SdpAttribute { u16 id, length; const u8 *value; u16 cache, reserved; };
 struct SdpRecord { u8 bytes[0x24]; } __attribute__((aligned(4)));
 struct BridgeFrame { u8 type, reserved; u16 length; u32 generation; u8 data[MAX_DATA]; };
+struct AaBridgeFrame { u8 type, reserved; u16 length; u32 generation; u8 data[AA_MAX_DATA]; };
 struct PollFd { int fd; short events, revents; };
 /* a: accepted/queued flag, b: bridge|overflow<<1 or SDK status, c: generation
  * or RF_ACCEPT result, d: SDK detail<<8|reason. */
@@ -107,6 +111,23 @@ struct GraftState {
      * during fresh MMI Bluetooth pairing (stock btstack PBAP/HFP/A2DP SDP). */
     u32 dial_retry_at;
     u32 dial_channel;
+    /* Appended-only Android Auto Wireless RFCOMM server (UUID
+     * 4de17a00-52cb-11e6-bdf4-0800200c9a66) bridged on 127.0.0.1:57343. */
+    volatile u32 aa_lock, aa_generation, aa_connected;
+    volatile u32 aa_queue_read, aa_queue_write, aa_queue_count;
+    volatile u32 aa_credit_generation, aa_tx_busy, aa_overflow;
+    volatile u32 aa_bridge_ready;
+    volatile u32 aa_open_accepts, aa_open_rejects, aa_connects, aa_disconnects;
+    u32 aa_worker_tid;
+    u8 aa_granted_channel, aa_peer_valid, aa_peer_address[6];
+    struct RfChannel aa_channel;
+    struct SdpRecord aa_record;
+    struct SdpAttribute aa_attributes[2];
+    u8 aa_service_class[19], aa_protocol[14], aa_pad[3];
+    struct RfPacket aa_tx_packet;
+    u8 aa_tx_data[AA_MAX_DATA];
+    struct AaBridgeFrame aa_queue[AA_QUEUE_SLOTS];
+    u8 aa_from_daemon[8 + AA_MAX_DATA];
 };
 
 typedef char check_event_size[(sizeof(struct RfEvent) == 16) ? 1 : -1];
@@ -115,6 +136,7 @@ typedef char check_record_size[(sizeof(struct SdpRecord) == 0x24) ? 1 : -1];
 typedef char check_cmgr_size[(sizeof(struct CmgrHandler) == 124) ? 1 : -1];
 typedef char check_state_size[(sizeof(struct GraftState) <= STATE_BYTES - 4u) ? 1 : -1];
 typedef char check_packet_align[(__builtin_offsetof(struct GraftState, tx_packet) % 4 == 0) ? 1 : -1];
+typedef char check_aa_packet_align[(__builtin_offsetof(struct GraftState, aa_tx_packet) % 4 == 0) ? 1 : -1];
 typedef char check_granted_offset[(__builtin_offsetof(struct GraftState, granted_channel) == 0x30) ? 1 : -1];
 
 #ifdef MHI2Q_GRAFT_DYNAMIC
@@ -287,6 +309,11 @@ static const u8 protocol_bytes[14] = {
 __attribute__((used)) static const u8 carplay_service_class_bytes[19] = {
     0x35,0x11,0x1c,0xec,0x88,0x43,0x48,0xcd,0x41,0x40,
     0xa2,0x97,0x27,0x57,0x5d,0x50,0xbf,0x1f,0xd3
+};
+/* Android Auto Wireless RFCOMM SDP UUID: 4de17a00-52cb-11e6-bdf4-0800200c9a66 */
+__attribute__((used)) static const u8 aa_service_class_bytes[19] = {
+    0x35,0x11,0x1c,0x4d,0xe1,0x7a,0x00,0x52,0xcb,0x11,
+    0xe6,0xbd,0xf4,0x08,0x00,0x20,0x0c,0x9a,0x66
 };
 
 static void bytes_copy(u8 *dst, const u8 *src, u32 n) {
@@ -1256,6 +1283,467 @@ bridge_broken:
     }
 }
 
+/* Android Auto Wireless RFCOMM bridge (127.0.0.1:57343). Completely separate
+ * from CarPlay's iAP2 state and thread so an AA failure never impacts CarPlay. */
+static void aa_guard_lock(struct GraftState *s) {
+    while (__atomic_exchange_n(&s->aa_lock, 1u, __ATOMIC_ACQUIRE)) { }
+}
+static void aa_guard_unlock(struct GraftState *s) {
+    __atomic_store_n(&s->aa_lock, 0u, __ATOMIC_RELEASE);
+}
+static int aa_queue_push(struct GraftState *s, u8 type, u32 generation,
+                         const u8 *data, u16 length) {
+    if (s->aa_queue_count == AA_QUEUE_SLOTS) return 0;
+    struct AaBridgeFrame *f = &s->aa_queue[s->aa_queue_write];
+    f->type = type;
+    f->reserved = 0;
+    f->length = length;
+    f->generation = generation;
+    if (length) bytes_copy(f->data, data, length);
+    s->aa_queue_write = (s->aa_queue_write + 1u) & (AA_QUEUE_SLOTS - 1u);
+    ++s->aa_queue_count;
+    return 1;
+}
+static void aa_frame_header(u8 *dst, u8 type, u16 length, u32 generation) {
+    dst[0] = type; dst[1] = 0;
+    dst[2] = (u8)length; dst[3] = (u8)(length >> 8);
+    dst[4] = (u8)generation; dst[5] = (u8)(generation >> 8);
+    dst[6] = (u8)(generation >> 16); dst[7] = (u8)(generation >> 24);
+}
+static void aa_disconnect_channel(struct GraftState *s) {
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+    SDK_LOCK();
+#endif
+    if (s->aa_connected && s->aa_channel.bytes[0x5c] != 4)
+        (void)RF_DISCONNECT(&s->aa_channel);
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+    SDK_UNLOCK();
+#endif
+}
+static void aa_replenish_credit(struct GraftState *s, u8 kind, u32 generation) {
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+    SDK_LOCK();
+#endif
+    if (s->aa_connected && s->aa_generation == generation) {
+        if (kind == FRAME_DATA) {
+            (void)RF_CREDIT(&s->aa_channel, 1);
+        } else if (s->aa_credit_generation != generation) {
+            s->aa_credit_generation = generation;
+            (void)RF_CREDIT(&s->aa_channel, 4);
+        }
+    }
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+    SDK_UNLOCK();
+#endif
+}
+
+void graft_aa_rf_callback(void *channel, const struct RfEvent *event) {
+    struct GraftState *s = ST;
+    if (!event || channel != &s->aa_channel) return;
+    if (event->code == 1u) {
+        u32 bridge = __atomic_load_n(&s->aa_bridge_ready, __ATOMIC_ACQUIRE);
+        u32 overflow = __atomic_load_n(&s->aa_overflow, __ATOMIC_ACQUIRE);
+        int ready = bridge && !overflow && !s->aa_connected;
+        (void)RF_ACCEPT(channel, ready);
+        (void)__atomic_add_fetch(ready ? &s->aa_open_accepts : &s->aa_open_rejects,
+                                 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    if (event->code == 2u) {
+        if (event->status || s->aa_connected) {
+            if (!s->aa_connected) (void)RF_DISCONNECT(channel);
+            return;
+        }
+        int peer_valid = event->data != 0;
+        u8 peer[6];
+        if (peer_valid) bytes_copy(peer, (const u8 *)event->data + 13, 6);
+        aa_guard_lock(s);
+        ++s->aa_generation;
+        s->aa_connected = 1;
+        __atomic_store_n(&s->aa_tx_busy, 0u, __ATOMIC_RELEASE);
+        s->aa_peer_valid = (u8)peer_valid;
+        if (peer_valid) bytes_copy(s->aa_peer_address, peer, 6);
+        if (!aa_queue_push(s, FRAME_CONNECTED, s->aa_generation,
+                           s->aa_peer_address, peer_valid ? 6 : 0))
+            __atomic_store_n(&s->aa_overflow, 1u, __ATOMIC_RELEASE);
+        aa_guard_unlock(s);
+        (void)__atomic_add_fetch(&s->aa_connects, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    if (event->code == 4u) {
+        aa_guard_lock(s);
+        if (!s->aa_connected) {
+            aa_guard_unlock(s);
+            return;
+        }
+        u32 previous = s->aa_generation;
+        s->aa_connected = 0;
+        s->aa_peer_valid = 0;
+        __atomic_store_n(&s->aa_tx_busy, 0u, __ATOMIC_RELEASE);
+        ++s->aa_generation;
+        if (!aa_queue_push(s, FRAME_DISCONNECTED, previous, 0, 0))
+            __atomic_store_n(&s->aa_overflow, 1u, __ATOMIC_RELEASE);
+        aa_guard_unlock(s);
+        (void)__atomic_add_fetch(&s->aa_disconnects, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    if (event->code == 5u) {
+        u16 length = event_u16(event);
+        if (event->status == 17u || !event->data || !length || length > AA_MAX_DATA) return;
+        aa_guard_lock(s);
+        if (s->aa_connected) {
+            if (!aa_queue_push(s, FRAME_DATA, s->aa_generation,
+                               (const u8 *)event->data, length))
+                __atomic_store_n(&s->aa_overflow, 1u, __ATOMIC_RELEASE);
+        }
+        aa_guard_unlock(s);
+        return;
+    }
+    if (event->code == 6u && s->aa_connected && event->data == &s->aa_tx_packet) {
+        __atomic_store_n(&s->aa_tx_busy, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static void *graft_aa_worker(void *ignored) {
+    (void)ignored;
+    struct GraftState *s = ST;
+    const struct SockAddrIn endpoint = {
+        16, 2, (u8)(AA_BRIDGE_PORT >> 8), (u8)AA_BRIDGE_PORT,
+        {127,0,0,1}, {0,0,0,0,0,0,0,0}
+    };
+    int fd = -1;
+    u8 header[8];
+    u32 out_offset = 0, out_length = 0;
+    u32 in_used = 0, in_need = 8;
+    u32 tx_length = 0, tx_offset = 0, tx_generation = 0;
+    u32 snapshot_generation = 0;
+    u8 snapshot_peer[6];
+    u8 snapshot_peer_valid = 0;
+    int snapshot_pending = 0;
+    int disconnect_requested = 0;
+    u32 tx_busy_since = 0;
+    int tx_expired = 0;
+    u32 last_connects = 0, last_disconnects = 0, last_rejects = 0;
+    int waiting_logged = 0;
+    u32 cause = 0;
+    struct DiagBudget budget = {0, 0, 0};
+
+    for (;;) {
+        u32 cur_c = __atomic_load_n(&s->aa_connects, __ATOMIC_RELAXED);
+        u32 cur_d = __atomic_load_n(&s->aa_disconnects, __ATOMIC_RELAXED);
+        u32 cur_r = __atomic_load_n(&s->aa_open_rejects, __ATOMIC_RELAXED);
+        if (cur_c != last_connects) {
+            last_connects = cur_c;
+            if (diag_allow(&budget))
+                (void)SLOGF(SLOG_CODE, SLOG_INFO,
+                            "[aa-graft] rfcomm connected gen=%u connects=%u",
+                            s->aa_generation, cur_c);
+        }
+        if (cur_d != last_disconnects) {
+            last_disconnects = cur_d;
+            if (diag_allow(&budget))
+                (void)SLOGF(SLOG_CODE, SLOG_INFO,
+                            "[aa-graft] rfcomm disconnected disconnects=%u", cur_d);
+        }
+        if (cur_r != last_rejects) {
+            last_rejects = cur_r;
+            if (diag_sparse(cur_r) && diag_allow(&budget))
+                (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                            "[aa-graft] rfcomm open rejected total=%u bridge=%u",
+                            cur_r, __atomic_load_n(&s->aa_bridge_ready, __ATOMIC_ACQUIRE));
+        }
+
+        if (__atomic_load_n(&s->aa_overflow, __ATOMIC_ACQUIRE)) {
+            cause = 1;
+            goto aa_bridge_broken;
+        }
+        if (fd < 0) {
+            aa_guard_lock(s);
+            int old_link = s->aa_connected != 0;
+            aa_guard_unlock(s);
+            if (old_link) {
+                if (!disconnect_requested) {
+                    aa_disconnect_channel(s);
+                    disconnect_requested = 1;
+                } else if (++disconnect_requested >= 25) {
+                    aa_guard_lock(s);
+                    s->aa_connected = 0;
+                    s->aa_peer_valid = 0;
+                    ++s->aa_generation;
+                    __atomic_store_n(&s->aa_tx_busy, 0u, __ATOMIC_RELEASE);
+                    aa_guard_unlock(s);
+                    disconnect_requested = 0;
+                    if (diag_allow(&budget))
+                        (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                                    "[aa-graft] disconnect timeout (5s); forcing link idle");
+                    continue;
+                }
+                (void)USLEEP(200000);
+                continue;
+            }
+            disconnect_requested = 0;
+            fd = SOCKET(2, 1, 0);
+            if (fd < 0 || CONNECT(fd, &endpoint, 16) != 0) {
+                if (fd >= 0) (void)CLOSE(fd);
+                fd = -1;
+                if (!waiting_logged && diag_allow(&budget)) {
+                    waiting_logged = 1;
+                    (void)SLOGF(SLOG_CODE, SLOG_INFO,
+                                "[aa-graft] bridge waiting for daemon on 127.0.0.1:%u",
+                                AA_BRIDGE_PORT);
+                }
+                (void)USLEEP(200000);
+                continue;
+            }
+            aa_guard_lock(s);
+            snapshot_pending = s->aa_connected != 0;
+            snapshot_generation = s->aa_generation;
+            snapshot_peer_valid = s->aa_peer_valid;
+            if (snapshot_peer_valid) bytes_copy(snapshot_peer, s->aa_peer_address, 6);
+            aa_guard_unlock(s);
+            out_offset = out_length = in_used = 0;
+            in_need = 8;
+            tx_length = tx_offset = 0;
+            __atomic_store_n(&s->aa_bridge_ready, 1u, __ATOMIC_RELEASE);
+            waiting_logged = 0;
+            if (diag_allow(&budget))
+                (void)SLOGF(SLOG_CODE, SLOG_INFO,
+                            "[aa-graft] bridge up channel=%u gen=%u linked=%d",
+                            s->aa_granted_channel, snapshot_generation, snapshot_pending);
+        }
+
+        if (!tx_expired && __atomic_load_n(&s->aa_tx_busy, __ATOMIC_ACQUIRE) &&
+            monotonic_seconds() - tx_busy_since >= TX_TIMEOUT_SECONDS) {
+            tx_expired = 1;
+            if (diag_allow(&budget))
+                (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                            "[aa-graft] send not completed in %us; closing link",
+                            TX_TIMEOUT_SECONDS);
+            aa_disconnect_channel(s);
+        }
+
+        if (tx_length && !__atomic_load_n(&s->aa_tx_busy, __ATOMIC_ACQUIRE)) {
+            if (!s->aa_connected || s->aa_generation != tx_generation) {
+                tx_length = tx_offset = 0;
+                in_used = 0; in_need = 8;
+            } else {
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+                SDK_LOCK();
+                if (!s->aa_connected || s->aa_generation != tx_generation ||
+                    s->aa_channel.bytes[0x5c] == 4) {
+                    SDK_UNLOCK();
+                    tx_length = tx_offset = 0;
+                    in_used = 0; in_need = 8;
+                    continue;
+                }
+                int limit = RF_MAX_PAYLOAD(&s->aa_channel);
+#else
+                int limit = 256;
+#endif
+                if (limit <= 0) {
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+                    SDK_UNLOCK();
+#endif
+                    cause = 6;
+                    goto aa_bridge_broken;
+                }
+                u32 part = tx_length - tx_offset;
+                if (part > (u32)limit) part = (u32)limit;
+                bytes_copy(s->aa_tx_data, s->aa_from_daemon + 8u + tx_offset, part);
+                bytes_zero(s->aa_tx_packet.bytes, 0x64);
+                *(u8 **)(s->aa_tx_packet.bytes + 8) = s->aa_tx_data;
+                *(u16 *)(s->aa_tx_packet.bytes + 12) = (u16)part;
+                __atomic_store_n(&s->aa_tx_busy, 1u, __ATOMIC_RELEASE);
+                tx_busy_since = monotonic_seconds();
+                tx_expired = 0;
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+                int sent = RF_SEND(&s->aa_channel, &s->aa_tx_packet);
+                SDK_UNLOCK();
+                if (sent != 2) {
+                    __atomic_store_n(&s->aa_tx_busy, 0u, __ATOMIC_RELEASE);
+                    cause = 7;
+                    goto aa_bridge_broken;
+                }
+#else
+                __atomic_store_n(&s->aa_tx_busy, 0u, __ATOMIC_RELEASE);
+#endif
+                tx_offset += part;
+                if (tx_offset == tx_length) {
+                    tx_length = tx_offset = 0;
+                    in_used = 0; in_need = 8;
+                }
+            }
+        }
+
+        struct AaBridgeFrame *out = 0;
+        if (!out_length) {
+            if (snapshot_pending) {
+                u16 slen = snapshot_peer_valid ? 6u : 0u;
+                aa_frame_header(header, FRAME_CONNECTED, slen, snapshot_generation);
+                out_length = 8u + slen;
+            } else {
+                aa_guard_lock(s);
+                if (s->aa_queue_count) out = &s->aa_queue[s->aa_queue_read];
+                if (out) {
+                    aa_frame_header(header, out->type, out->length, out->generation);
+                    out_length = 8u + out->length;
+                }
+                aa_guard_unlock(s);
+            }
+        }
+
+        struct PollFd pfd = { fd, 0, 0 };
+        if (out_length) pfd.events |= 0x0002;
+        if (!tx_length) pfd.events |= 0x0001;
+        int polled = POLL(&pfd, 1, 20);
+        if (polled < 0 || (pfd.revents & POLL_FAILURES)) { cause = 2; goto aa_bridge_broken; }
+
+        if ((pfd.revents & 0x0002) && out_length) {
+            const u8 *data;
+            u32 count;
+            if (out_offset < 8) {
+                data = header + out_offset;
+                count = 8u - out_offset;
+            } else if (snapshot_pending) {
+                data = snapshot_peer + (out_offset - 8u);
+                count = out_length - out_offset;
+            } else {
+                if (!out) out = &s->aa_queue[s->aa_queue_read];
+                data = out->data + out_offset - 8u;
+                count = out_length - out_offset;
+            }
+            int written = SEND(fd, data, count, 0x80);
+            if (written == 0) { cause = 3; goto aa_bridge_broken; }
+            if (written > 0) out_offset += (u32)written;
+            if (out_offset == out_length) {
+                u8 sent_type = header[0];
+                u32 sent_generation = header_generation(header);
+                if (snapshot_pending) {
+                    snapshot_pending = 0;
+                } else {
+                    aa_guard_lock(s);
+                    s->aa_queue_read = (s->aa_queue_read + 1u) & (AA_QUEUE_SLOTS - 1u);
+                    --s->aa_queue_count;
+                    aa_guard_unlock(s);
+                }
+                out_offset = out_length = 0;
+                if (sent_type == FRAME_CONNECTED || sent_type == FRAME_DATA)
+                    aa_replenish_credit(s, sent_type, sent_generation);
+            }
+        }
+
+        if (pfd.revents & 0x0001) {
+            int got = RECV(fd, s->aa_from_daemon + in_used, in_need - in_used, 0x80);
+            if (got == 0) { cause = 4; goto aa_bridge_broken; }
+            if (got > 0) {
+                in_used += (u32)got;
+                if (in_used == 8 && in_need == 8) {
+                    u16 length = (u16)s->aa_from_daemon[2] |
+                                 (u16)((u16)s->aa_from_daemon[3] << 8);
+                    u8 kind = s->aa_from_daemon[0];
+                    u32 generation = header_generation(s->aa_from_daemon);
+                    if (s->aa_from_daemon[1] != 0 ||
+                        !((kind == FRAME_DATA && length && length <= AA_MAX_DATA) ||
+                          (kind == FRAME_DISCONNECTED && !length && generation))) {
+                        cause = 5;
+                        goto aa_bridge_broken;
+                    }
+                    if (kind == FRAME_DISCONNECTED) {
+                        if (s->aa_connected && s->aa_generation == generation)
+                            aa_disconnect_channel(s);
+                        in_used = 0;
+                        continue;
+                    }
+                    in_need = 8u + length;
+                }
+                if (in_used == in_need && in_need > 8) {
+                    u32 generation = header_generation(s->aa_from_daemon);
+                    u16 length = (u16)(in_need - 8u);
+                    if (s->aa_from_daemon[0] == FRAME_DATA &&
+                        s->aa_connected && s->aa_generation == generation) {
+                        tx_length = length;
+                        tx_offset = 0;
+                        tx_generation = generation;
+                    } else {
+                        in_used = 0; in_need = 8;
+                    }
+                }
+            }
+        }
+        continue;
+
+aa_bridge_broken:
+        __atomic_store_n(&s->aa_bridge_ready, 0u, __ATOMIC_RELEASE);
+        if (fd >= 0) (void)CLOSE(fd);
+        fd = -1;
+        out_offset = out_length = in_used = 0;
+        in_need = 8;
+        tx_length = tx_offset = 0;
+        snapshot_pending = 0;
+        aa_guard_lock(s);
+        s->aa_queue_read = s->aa_queue_write = s->aa_queue_count = 0;
+        __atomic_store_n(&s->aa_overflow, 0u, __ATOMIC_RELEASE);
+        int was_connected = s->aa_connected != 0;
+        aa_guard_unlock(s);
+        if (diag_allow(&budget))
+            (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                        "[aa-graft] bridge down cause=%u linked=%d", cause, was_connected);
+        cause = 0;
+        if (was_connected && !disconnect_requested) {
+            aa_disconnect_channel(s);
+            disconnect_requested = 1;
+        }
+        (void)USLEEP(200000);
+    }
+}
+
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+static void graft_aa_init(struct GraftState *s) {
+    bytes_zero(s->aa_channel.bytes, sizeof(s->aa_channel));
+    bytes_zero(s->aa_record.bytes, sizeof(s->aa_record));
+    bytes_zero((u8 *)s->aa_attributes, sizeof(s->aa_attributes));
+    bytes_copy(s->aa_service_class, aa_service_class_bytes, 19);
+    bytes_copy(s->aa_protocol, protocol_bytes, 14);
+    *(u16 *)(s->aa_channel.bytes + 12) = AA_MAX_DATA;
+    *(void (**)(void *,const struct RfEvent *))(s->aa_channel.bytes + 8) = graft_aa_rf_callback;
+    *(void **)(s->aa_channel.bytes + 20) = s;
+    s->aa_granted_channel = 0;
+    int status = RF_REGISTER(&s->aa_channel, &s->aa_granted_channel, 0);
+    if (status) {
+        (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                    "[aa-graft] init skipped: rfcomm register status=%d", status);
+        return;
+    }
+    s->aa_protocol[13] = s->aa_granted_channel;
+    s->aa_attributes[0].id = 1;
+    s->aa_attributes[0].length = 19;
+    s->aa_attributes[0].value = s->aa_service_class;
+    s->aa_attributes[1].id = 4;
+    s->aa_attributes[1].length = 14;
+    s->aa_attributes[1].value = s->aa_protocol;
+    s->aa_record.bytes[8] = 2;
+    *(struct SdpAttribute **)(s->aa_record.bytes + 12) = s->aa_attributes;
+    status = SDP_ADD(&s->aa_record);
+    if (status) {
+        (void)RF_DEREGISTER(&s->aa_channel, &s->aa_granted_channel);
+        (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                    "[aa-graft] init skipped: AA SDP record status=%d channel=%u",
+                    status, s->aa_granted_channel);
+        return;
+    }
+    if (PTHREAD_CREATE(&s->aa_worker_tid, 0, graft_aa_worker, 0) != 0) {
+        (void)SDP_REMOVE(&s->aa_record);
+        (void)RF_DEREGISTER(&s->aa_channel, &s->aa_granted_channel);
+        (void)SLOGF(SLOG_CODE, SLOG_WARNING,
+                    "[aa-graft] init skipped: worker thread creation failed");
+        return;
+    }
+    (void)SLOGF(SLOG_CODE, SLOG_INFO,
+                "[aa-graft] init ok: rfcomm channel=%u, AA Wireless SDP record added",
+                s->aa_granted_channel);
+}
+#endif
+
 void graft_init(void) {
     struct GraftState *s = ST;
     if (__atomic_exchange_n(&s->once, 1u, __ATOMIC_ACQ_REL)) return;
@@ -1331,6 +1819,9 @@ void graft_init(void) {
                     "[cp-graft] init FAILED: worker thread; registration removed");
     } else {
         s->status = 0;
+#ifndef MHI2Q_GRAFT_QEMU_SYNTHETIC
+        graft_aa_init(s);
+#endif
         __atomic_store_n(&s->discovery_ready, 1u, __ATOMIC_RELEASE);
         /* SDP_ADD queued its EIR refreshes before discovery_ready became
          * visible. Request one more refresh after complete registration. */

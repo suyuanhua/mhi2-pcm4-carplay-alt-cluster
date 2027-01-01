@@ -1,0 +1,728 @@
+//! Android Auto Wireless Bluetooth RFCOMM bootstrap and TCP 5277 probe/server.
+//!
+//! Runs independently of CarPlay on its own background thread:
+//! - Accepts the btstack AA graft bridge on `127.0.0.1:57343` (SDP UUID
+//!   `4de17a00-52cb-11e6-bdf4-0800200c9a66`).
+//! - Performs the Wireless Projection Protocol (WPP) RFCOMM handshake using the
+//!   existing `unit.env` hotspot credentials from `control::Config`.
+//! - Listens on TCP port `5277` for the phone's Android Auto Projection (AAP)
+//!   socket connection (Phase 1 verifies end-to-end Wi-Fi + AAP handshake;
+//!   Phase 2 hands this socket off to stock `gal` via `libgal_wifi_shim.so`).
+
+use crate::control::Config;
+use crate::{HEADER_LEN, TYPE_CONNECTED, TYPE_DATA, TYPE_DISCONNECTED};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+pub const AA_BRIDGE_ADDR: &str = "127.0.0.1:57343";
+pub const AA_DEFAULT_TCP_PORT: u16 = 5277;
+const AA_MAX_BRIDGE_PAYLOAD: usize = 1024;
+const AA_MAX_RFCOMM_BUF: usize = 16 * 1024;
+const AA_FRAME_HEADER_LEN: usize = 4;
+
+// WPP Bluetooth RFCOMM Message IDs (u16 big-endian)
+pub const MSG_WIFI_START_REQUEST: u16 = 1;
+pub const MSG_WIFI_INFO_REQUEST: u16 = 2;
+pub const MSG_WIFI_INFO_RESPONSE: u16 = 3;
+pub const MSG_WIFI_VERSION_REQUEST: u16 = 4;
+pub const MSG_WIFI_VERSION_RESPONSE: u16 = 5;
+pub const MSG_WIFI_CONNECT_STATUS: u16 = 6;
+pub const MSG_WIFI_START_RESPONSE: u16 = 7;
+pub const MSG_WIFI_PING_REQUEST: u16 = 8;
+pub const MSG_WIFI_PING_RESPONSE: u16 = 9;
+pub const MSG_WIFI_SETUP_INFO: u16 = 11;
+
+pub const SECURITY_MODE_WPA2_PERSONAL: u64 = 8;
+pub const ACCESS_POINT_TYPE_STATIC: u64 = 0;
+
+#[derive(Debug, Clone)]
+pub struct AaConfig {
+    pub ip_address: String,
+    pub tcp_port: u16,
+    pub ssid: String,
+    pub passphrase: String,
+    pub bssid: String,
+}
+
+impl AaConfig {
+    pub fn from_carplay_config(config: &Config) -> Self {
+        let tcp_port = std::env::var("CP_AA_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(AA_DEFAULT_TCP_PORT);
+        Self {
+            ip_address: config.ip_address.clone(),
+            tcp_port,
+            ssid: config.ssid.clone(),
+            passphrase: config.passphrase.clone(),
+            bssid: config.device_id.trim().to_ascii_uppercase(),
+        }
+    }
+}
+
+fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+}
+
+fn encode_varint_field(out: &mut Vec<u8>, field_num: u32, value: u64) {
+    encode_varint(out, u64::from(field_num) << 3);
+    encode_varint(out, value);
+}
+
+fn encode_string_field(out: &mut Vec<u8>, field_num: u32, value: &str) {
+    encode_varint(out, (u64::from(field_num) << 3) | 2);
+    encode_varint(out, value.len() as u64);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn decode_varint(input: &[u8]) -> Option<(u64, usize)> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for (idx, &b) in input.iter().enumerate() {
+        if shift >= 64 {
+            return None;
+        }
+        result |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Some((result, idx + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Extract the first varint value for `target_field` from a protobuf message.
+pub fn decode_varint_field(mut input: &[u8], target_field: u32) -> Option<u64> {
+    while !input.is_empty() {
+        let (tag, used) = decode_varint(input)?;
+        input = &input[used..];
+        let field_num = (tag >> 3) as u32;
+        let wire_type = (tag & 0x07) as u8;
+        match wire_type {
+            0 => {
+                let (val, n) = decode_varint(input)?;
+                input = &input[n..];
+                if field_num == target_field {
+                    return Some(val);
+                }
+            }
+            1 => {
+                if input.len() < 8 {
+                    return None;
+                }
+                input = &input[8..];
+            }
+            2 => {
+                let (len, n) = decode_varint(input)?;
+                input = &input[n..];
+                let len = len as usize;
+                if input.len() < len {
+                    return None;
+                }
+                input = &input[len..];
+            }
+            5 => {
+                if input.len() < 4 {
+                    return None;
+                }
+                input = &input[4..];
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub fn encode_wifi_start_request(ip_address: &str, port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ip_address.len() + 8);
+    encode_string_field(&mut out, 1, ip_address);
+    encode_varint_field(&mut out, 2, u64::from(port));
+    out
+}
+
+pub fn encode_wifi_info_response(
+    ssid: &str,
+    key: &str,
+    bssid: &str,
+    security_mode: u64,
+    access_point_type: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ssid.len() + key.len() + bssid.len() + 16);
+    encode_string_field(&mut out, 1, ssid);
+    encode_string_field(&mut out, 2, key);
+    encode_string_field(&mut out, 3, bssid);
+    encode_varint_field(&mut out, 4, security_mode);
+    encode_varint_field(&mut out, 5, access_point_type);
+    out
+}
+
+pub fn encode_wifi_version_response(major: u32, minor: u32, status: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    encode_varint_field(&mut out, 1, u64::from(major));
+    encode_varint_field(&mut out, 2, u64::from(minor));
+    encode_varint_field(&mut out, 4, u64::from(status));
+    out
+}
+
+pub fn pack_aa_frame(msg_id: u16, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u16;
+    let mut frame = Vec::with_capacity(AA_FRAME_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&msg_id.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[derive(Default)]
+pub struct AaFrameParser {
+    buf: Vec<u8>,
+}
+
+impl AaFrameParser {
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        self.buf.extend_from_slice(data);
+        let mut frames = Vec::new();
+        while self.buf.len() >= AA_FRAME_HEADER_LEN {
+            let len = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+            if len > AA_MAX_RFCOMM_BUF {
+                eprintln!("[aa-bt] invalid RFCOMM frame length={len}; clearing buffer");
+                self.buf.clear();
+                break;
+            }
+            if self.buf.len() < AA_FRAME_HEADER_LEN + len {
+                break;
+            }
+            let msg_id = u16::from_be_bytes([self.buf[2], self.buf[3]]);
+            let payload = self.buf[AA_FRAME_HEADER_LEN..AA_FRAME_HEADER_LEN + len].to_vec();
+            self.buf.drain(..AA_FRAME_HEADER_LEN + len);
+            frames.push((msg_id, payload));
+        }
+        if self.buf.len() > AA_MAX_RFCOMM_BUF {
+            self.buf.clear();
+        }
+        frames
+    }
+}
+
+fn msg_name(id: u16) -> &'static str {
+    match id {
+        MSG_WIFI_START_REQUEST => "WifiStartRequest",
+        MSG_WIFI_INFO_REQUEST => "WifiInfoRequest",
+        MSG_WIFI_INFO_RESPONSE => "WifiInfoResponse",
+        MSG_WIFI_VERSION_REQUEST => "WifiVersionRequest",
+        MSG_WIFI_VERSION_RESPONSE => "WifiVersionResponse",
+        MSG_WIFI_CONNECT_STATUS => "WifiConnectStatus",
+        MSG_WIFI_START_RESPONSE => "WifiStartResponse",
+        MSG_WIFI_PING_REQUEST => "WifiPingRequest",
+        MSG_WIFI_PING_RESPONSE => "WifiPingResponse",
+        MSG_WIFI_SETUP_INFO => "WifiSetupInfo",
+        _ => "Unknown",
+    }
+}
+
+fn write_bridge_frame(
+    stream: &mut impl Write,
+    kind: u8,
+    generation: u32,
+    data: &[u8],
+) -> io::Result<()> {
+    let mut header = [0u8; HEADER_LEN];
+    header[0] = kind;
+    header[1] = 0;
+    let len = data.len() as u16;
+    header[2..4].copy_from_slice(&len.to_le_bytes());
+    header[4..8].copy_from_slice(&generation.to_le_bytes());
+    stream.write_all(&header)?;
+    if !data.is_empty() {
+        stream.write_all(data)?;
+    }
+    Ok(())
+}
+
+fn send_aa_message(
+    stream: &mut impl Write,
+    generation: u32,
+    msg_id: u16,
+    payload: &[u8],
+) -> io::Result<()> {
+    let raw = pack_aa_frame(msg_id, payload);
+    for chunk in raw.chunks(AA_MAX_BRIDGE_PAYLOAD) {
+        write_bridge_frame(stream, TYPE_DATA, generation, chunk)?;
+    }
+    Ok(())
+}
+
+fn handle_aa_frame(
+    stream: &mut impl Write,
+    generation: u32,
+    config: &AaConfig,
+    msg_id: u16,
+    payload: &[u8],
+) -> io::Result<()> {
+    match msg_id {
+        MSG_WIFI_INFO_REQUEST => {
+            let reply = encode_wifi_info_response(
+                &config.ssid,
+                &config.passphrase,
+                &config.bssid,
+                SECURITY_MODE_WPA2_PERSONAL,
+                ACCESS_POINT_TYPE_STATIC,
+            );
+            eprintln!(
+                "[aa-bt] rx WifiInfoRequest -> tx WifiInfoResponse (ssid_len={} key_len={} bssid_len={} sec=WPA2_PERSONAL ap=STATIC)",
+                config.ssid.len(),
+                config.passphrase.len(),
+                config.bssid.len()
+            );
+            send_aa_message(stream, generation, MSG_WIFI_INFO_RESPONSE, &reply)?;
+        }
+        MSG_WIFI_VERSION_REQUEST => {
+            let major = decode_varint_field(payload, 1).unwrap_or(0);
+            let minor = decode_varint_field(payload, 2).unwrap_or(0);
+            let reply = encode_wifi_version_response(1, 1, 0);
+            eprintln!(
+                "[aa-bt] rx WifiVersionRequest ({major}.{minor}) -> tx WifiVersionResponse (1.1 status=0)"
+            );
+            send_aa_message(stream, generation, MSG_WIFI_VERSION_RESPONSE, &reply)?;
+        }
+        MSG_WIFI_START_RESPONSE => {
+            let status = decode_varint_field(payload, 1);
+            eprintln!(
+                "[aa-bt] rx WifiStartResponse status={:?} (len={})",
+                status,
+                payload.len()
+            );
+        }
+        MSG_WIFI_CONNECT_STATUS => {
+            let status = decode_varint_field(payload, 1);
+            eprintln!(
+                "[aa-bt] rx WifiConnectStatus status={:?} (len={})",
+                status,
+                payload.len()
+            );
+        }
+        MSG_WIFI_PING_REQUEST => {
+            eprintln!("[aa-bt] rx WifiPingRequest (len={}) -> tx WifiPingResponse", payload.len());
+            send_aa_message(stream, generation, MSG_WIFI_PING_RESPONSE, payload)?;
+        }
+        _ => {
+            eprintln!(
+                "[aa-bt] rx {} (id={} len={})",
+                msg_name(msg_id),
+                msg_id,
+                payload.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn format_hex_preview(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().take(24).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn handle_tcp_probe_connection(mut stream: TcpStream, peer: SocketAddr) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    eprintln!(
+        "[aa-wifi] phone connected on TCP {} (peer_port={})",
+        stream.local_addr().map(|a| a.port()).unwrap_or(AA_DEFAULT_TCP_PORT),
+        peer.port()
+    );
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf) {
+        Ok(0) => eprintln!("[aa-wifi] phase1 probe: peer closed before sending AAP header"),
+        Ok(n) => {
+            let preview = format_hex_preview(&buf[..n]);
+            eprintln!(
+                "[aa-wifi] phase1 probe SUCCESS: rx {n} bytes AAP header=[{preview}]"
+            );
+        }
+        Err(error) => {
+            eprintln!("[aa-wifi] phase1 probe: read wait ended ({error})");
+        }
+    }
+}
+
+struct BridgeReader {
+    buf: Vec<u8>,
+}
+
+impl BridgeReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(2048),
+        }
+    }
+
+    fn read_available(&mut self, stream: &mut TcpStream) -> io::Result<Option<Vec<(u8, u32, Vec<u8>)>>> {
+        let mut tmp = [0u8; 1024];
+        match stream.read(&mut tmp) {
+            Ok(0) => return Ok(None),
+            Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        let mut out = Vec::new();
+        while self.buf.len() >= HEADER_LEN {
+            let kind = self.buf[0];
+            let reserved = self.buf[1];
+            let len = u16::from_le_bytes([self.buf[2], self.buf[3]]) as usize;
+            let generation = u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+            if reserved != 0 || len > AA_MAX_BRIDGE_PAYLOAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad AA bridge header kind={kind} reserved={reserved} len={len}"),
+                ));
+            }
+            if self.buf.len() < HEADER_LEN + len {
+                break;
+            }
+            let data = self.buf[HEADER_LEN..HEADER_LEN + len].to_vec();
+            self.buf.drain(..HEADER_LEN + len);
+            out.push((kind, generation, data));
+        }
+        Ok(Some(out))
+    }
+}
+
+pub fn run_loop(
+    bridge_listener: TcpListener,
+    tcp_listener: Option<TcpListener>,
+    config: AaConfig,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = bridge_listener.set_nonblocking(true);
+    if let Some(ref l) = tcp_listener {
+        let _ = l.set_nonblocking(true);
+    }
+
+    let mut bridge: Option<(TcpStream, BridgeReader)> = None;
+    let mut active_gen: Option<u32> = None;
+    let mut parser = AaFrameParser::default();
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(ref l) = tcp_listener {
+            match l.accept() {
+                Ok((stream, peer)) => {
+                    std::thread::Builder::new()
+                        .name("aa-tcp-probe".into())
+                        .spawn(move || handle_tcp_probe_connection(stream, peer))
+                        .ok();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    eprintln!("[aa-wifi] TCP accept error: {e}");
+                }
+            }
+        }
+
+        if bridge.is_none() {
+            match bridge_listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_nonblocking(true);
+                    eprintln!("[aa-bt] graft bridge connected");
+                    active_gen = None;
+                    parser.clear();
+                    bridge = Some((stream, BridgeReader::new()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    eprintln!("[aa-bt] bridge accept error: {e}");
+                }
+            }
+        }
+
+        if let Some((ref mut stream, ref mut reader)) = bridge {
+            match reader.read_available(stream) {
+                Ok(None) => {
+                    eprintln!("[aa-bt] graft bridge closed");
+                    bridge = None;
+                    active_gen = None;
+                    parser.clear();
+                }
+                Err(e) => {
+                    eprintln!("[aa-bt] graft bridge error: {e}");
+                    bridge = None;
+                    active_gen = None;
+                    parser.clear();
+                }
+                Ok(Some(frames)) => {
+                    let mut failed = false;
+                    for (kind, generation, data) in frames {
+                        match kind {
+                            TYPE_CONNECTED => {
+                                active_gen = Some(generation);
+                                parser.clear();
+                                eprintln!(
+                                    "[aa-bt] rfcomm connected gen={generation} peer_len={} -> tx WifiStartRequest (port={})",
+                                    data.len(),
+                                    config.tcp_port
+                                );
+                                let req = encode_wifi_start_request(&config.ip_address, config.tcp_port);
+                                if let Err(e) = send_aa_message(
+                                    stream,
+                                    generation,
+                                    MSG_WIFI_START_REQUEST,
+                                    &req,
+                                ) {
+                                    eprintln!("[aa-bt] failed sending WifiStartRequest: {e}");
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            TYPE_DISCONNECTED => {
+                                eprintln!("[aa-bt] rfcomm disconnected gen={generation}");
+                                if active_gen == Some(generation) {
+                                    active_gen = None;
+                                    parser.clear();
+                                }
+                            }
+                            TYPE_DATA => {
+                                if active_gen != Some(generation) {
+                                    continue;
+                                }
+                                for (msg_id, payload) in parser.push(&data) {
+                                    if let Err(e) = handle_aa_frame(
+                                        stream,
+                                        generation,
+                                        &config,
+                                        msg_id,
+                                        &payload,
+                                    ) {
+                                        eprintln!("[aa-bt] failed replying to msg {msg_id}: {e}");
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                                if failed {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if failed {
+                        bridge = None;
+                        active_gen = None;
+                        parser.clear();
+                    }
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn start_background(config: &Config) {
+    if std::env::var_os("CP_AA_WIRELESS_DISABLED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("[aa-bt] disabled by CP_AA_WIRELESS_DISABLED=1");
+        return;
+    }
+    let aa_config = AaConfig::from_carplay_config(config);
+    let bridge_listener = match TcpListener::bind(AA_BRIDGE_ADDR) {
+        Ok(l) => {
+            eprintln!("[aa-bt] listening on {AA_BRIDGE_ADDR}");
+            l
+        }
+        Err(e) => {
+            eprintln!("[aa-bt] bind {AA_BRIDGE_ADDR} failed (AA wireless inactive): {e}");
+            return;
+        }
+    };
+    let tcp_addr = format!("0.0.0.0:{}", aa_config.tcp_port);
+    let tcp_listener = match TcpListener::bind(&tcp_addr) {
+        Ok(l) => {
+            eprintln!("[aa-wifi] listening on {tcp_addr}");
+            Some(l)
+        }
+        Err(e) => {
+            eprintln!("[aa-wifi] bind {tcp_addr} failed (continuing with BT handshake only): {e}");
+            None
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Err(e) = std::thread::Builder::new()
+        .name("aa-wireless".into())
+        .spawn(move || run_loop(bridge_listener, tcp_listener, aa_config, stop))
+    {
+        eprintln!("[aa-bt] failed to spawn aa-wireless thread: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_wifi_start_request_wire_format() {
+        let payload = encode_wifi_start_request("10.173.189.1", 5277);
+        // field 1 (0x0a), len 12 (0x0c), "10.173.189.1", field 2 (0x10), varint(5277 = 0x149d -> 0x9d 0x29)
+        let mut expected = vec![0x0a, 12];
+        expected.extend_from_slice(b"10.173.189.1");
+        expected.extend_from_slice(&[0x10, 0x9d, 0x29]);
+        assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn encodes_wifi_info_response_wire_format() {
+        let payload = encode_wifi_info_response(
+            "PCM4_AP",
+            "secret123",
+            "AA:BB:CC:DD:EE:FF",
+            SECURITY_MODE_WPA2_PERSONAL,
+            ACCESS_POINT_TYPE_STATIC,
+        );
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x0a, 7]);
+        expected.extend_from_slice(b"PCM4_AP");
+        expected.extend_from_slice(&[0x12, 9]);
+        expected.extend_from_slice(b"secret123");
+        expected.extend_from_slice(&[0x1a, 17]);
+        expected.extend_from_slice(b"AA:BB:CC:DD:EE:FF");
+        expected.extend_from_slice(&[0x20, 8]); // security_mode = WPA2_PERSONAL
+        expected.extend_from_slice(&[0x28, 0]); // access_point_type = STATIC
+        assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn decodes_status_varint_field() {
+        // field 1 = 0 (SUCCESS)
+        assert_eq!(decode_varint_field(&[0x08, 0x00], 1), Some(0));
+        // field 1 = 3 (error)
+        assert_eq!(decode_varint_field(&[0x08, 0x03], 1), Some(3));
+        // string field 1 skipped, varint field 2 extracted
+        assert_eq!(decode_varint_field(&[0x0a, 0x02, b'o', b'k', 0x10, 0x2a], 2), Some(42));
+    }
+
+    #[test]
+    fn reassembles_fragmented_rfcomm_frames() {
+        let f1 = pack_aa_frame(MSG_WIFI_INFO_REQUEST, &[]);
+        let f2 = pack_aa_frame(MSG_WIFI_START_RESPONSE, &[0x08, 0x00]);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&f2);
+
+        let mut parser = AaFrameParser::default();
+        let mut parsed = Vec::new();
+        for b in &stream {
+            parsed.extend(parser.push(&[*b]));
+        }
+        assert_eq!(
+            parsed,
+            vec![
+                (MSG_WIFI_INFO_REQUEST, vec![]),
+                (MSG_WIFI_START_RESPONSE, vec![0x08, 0x00]),
+            ]
+        );
+    }
+
+    #[test]
+    fn end_to_end_mock_graft_handshake_and_tcp_probe() {
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap();
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+
+        let cfg = AaConfig {
+            ip_address: "127.0.0.1".into(),
+            tcp_port: tcp_addr.port(),
+            ssid: "Porsche_WLAN_TEST".into(),
+            passphrase: "test-password".into(),
+            bssid: "11:22:33:44:55:66".into(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            run_loop(bridge_listener, Some(tcp_listener), cfg, stop_bg);
+        });
+
+        // Simulate btstack AA graft connecting to daemon
+        let mut graft = TcpStream::connect(bridge_addr).unwrap();
+        graft.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // 1. Phone connects over RFCOMM
+        write_bridge_frame(&mut graft, TYPE_CONNECTED, 1, &[1, 2, 3, 4, 5, 6]).unwrap();
+
+        // 2. Expect daemon to send WifiStartRequest (id=1)
+        let mut hdr = [0u8; HEADER_LEN];
+        graft.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], TYPE_DATA);
+        let blen = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+        let gen_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        assert_eq!(gen_id, 1);
+        let mut bdata = vec![0u8; blen];
+        graft.read_exact(&mut bdata).unwrap();
+        let mut phone_parser = AaFrameParser::default();
+        let rx = phone_parser.push(&bdata);
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].0, MSG_WIFI_START_REQUEST);
+        assert_eq!(decode_varint_field(&rx[0].1, 2), Some(u64::from(tcp_addr.port())));
+
+        // 3. Phone sends WifiInfoRequest (id=2)
+        let info_req = pack_aa_frame(MSG_WIFI_INFO_REQUEST, &[]);
+        write_bridge_frame(&mut graft, TYPE_DATA, 1, &info_req).unwrap();
+
+        // 4. Expect daemon to reply WifiInfoResponse (id=3)
+        graft.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], TYPE_DATA);
+        let blen = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+        let mut bdata = vec![0u8; blen];
+        graft.read_exact(&mut bdata).unwrap();
+        let rx = phone_parser.push(&bdata);
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].0, MSG_WIFI_INFO_RESPONSE);
+        assert_eq!(decode_varint_field(&rx[0].1, 4), Some(SECURITY_MODE_WPA2_PERSONAL));
+        assert_eq!(decode_varint_field(&rx[0].1, 5), Some(ACCESS_POINT_TYPE_STATIC));
+
+        // 5. Phone sends WifiStartResponse(status=0) and connects to TCP port with AAP VersionRequest
+        let start_resp = pack_aa_frame(MSG_WIFI_START_RESPONSE, &[0x08, 0x00]);
+        write_bridge_frame(&mut graft, TYPE_DATA, 1, &start_resp).unwrap();
+
+        let mut phone_tcp = TcpStream::connect(tcp_addr).unwrap();
+        phone_tcp
+            .write_all(&[0x00, 0x03, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x00, 0x06])
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Clean shutdown
+        write_bridge_frame(&mut graft, TYPE_DISCONNECTED, 1, &[]).unwrap();
+        drop(phone_tcp);
+        drop(graft);
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+}

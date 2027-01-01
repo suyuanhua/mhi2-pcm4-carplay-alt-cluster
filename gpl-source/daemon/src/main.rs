@@ -492,6 +492,7 @@ fn run() -> std::io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:57342")?;
     let _ = listener.set_nonblocking(true);
     eprintln!("[bridge] listening on 127.0.0.1:57342");
+    wireless_daemon::aa_wireless::start_background(&config);
     let tunnel_listener = match TcpListener::bind(TUNNEL_ADDR) {
         Ok(l) => {
             let _ = l.set_nonblocking(true);

@@ -12,6 +12,7 @@ mod first_pair;
 mod usb_phone;
 /// 0.6.12: NowPlaying frames seen on the RFCOMM link (log rate only).
 static NP_RFCOMM_RX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub mod aa_wireless;
 pub mod carplay_control;
 pub mod control;
 mod device_name;

@@ -102,11 +102,11 @@ if [ -r "$card/pcm4ac-crash-evidence.sh" ]; then
 fi
 if [ -f "$root/pcm4ac-pairing-retry" ] && command -v sloginfo >/dev/null 2>&1; then
     sloginfo -t 2>/dev/null | awk '
-        /\[cp-graft\]/ {
+        /\[cp-graft\]/ || /\[aa-graft\]/ {
             gsub(/peer=[0-9A-Fa-f:]+/, "peer=<redacted>")
             print
         }
-    ' | tail -n 120 > "$out/bluetooth-graft.txt"
+    ' | tail -n 160 > "$out/bluetooth-graft.txt"
 fi
 if [ -f "$(installed_file hmi-callback)" ]; then
     if [ -f "$prefix/tmp/pcm4-bt-callback.log" ] && [ ! -L "$prefix/tmp/pcm4-bt-callback.log" ]; then
